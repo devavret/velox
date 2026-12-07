@@ -72,9 +72,6 @@ class CudfDistinct : public CudfOperatorBase {
   const int64_t maxPartialAggregationMemoryUsage_;
 
   bool finished_ = false;
-  // True once the number of partitions of the state was added to the stats,
-  // which happens when the state is first drained.
-  bool statePartitionsRecorded_{false};
 
   // Prepares the input and creates the buffered states. Outlives
   // 'flushableBufferedState_' and 'partitionedBufferedState_', which refer to

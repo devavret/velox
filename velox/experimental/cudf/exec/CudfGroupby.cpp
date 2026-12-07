@@ -46,6 +46,7 @@
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <folly/ScopeGuard.h>
 
@@ -1617,13 +1618,13 @@ class CudfGroupby::GroupbyStateFactory final : public BufferedStateFactory {
       // into its state by one concatenate and re-aggregation, or compacted in
       // create() when it starts a state.
       //
-      // Note: When the input batch has low cardinality, this can result in an
+      // When the input batch has low cardinality, this can result in an
       // InputChunk that doesn't split easily when needed in
       // PartitionedBufferedState::splitLeaf(). But that's okay because it's
       // rare that we get low cardinality data that is not sufficiently
       // compacted in the partial aggregation step that always precedes a final
       // aggregation operator. Avoiding an additional groupby here is more
-      // important for performance reasons
+      // important for performance reasons.
 
       // TODO: Investigate introspecting the batch data with lightweight
       // functions like HLL to see if we can make a dynamic runtime decision on
@@ -1761,6 +1762,20 @@ class CudfGroupby::GroupbyStateFactory final : public BufferedStateFactory {
 
   CudfGroupby& owner_;
 };
+
+namespace {
+
+// Returns the name of 'type' for an error message, with the scale of a decimal
+// type, which the name leaves out. The scale is the one cuDF uses, which is
+// the negative of the scale of the Velox type.
+std::string describeType(cudf::data_type type) {
+  return cudf::is_fixed_point(type)
+      ? fmt::format(
+            "{} with cuDF scale {}", cudf::type_to_name(type), type.scale())
+      : cudf::type_to_name(type);
+}
+
+} // namespace
 
 // Creates the buffered states of a streaming final aggregation. A state is one
 // libcudf streaming_groupby table. A chunk is a prepared input: the grouping
@@ -1919,9 +1934,12 @@ class CudfGroupby::StreamingGroupbyStateFactory final
       for (size_t i = 0; i < columns.size(); ++i) {
         VELOX_CHECK(
             columns[i]->type() == factory_.preparedTypes_[i],
-            "State column {} of a streaming groupby table differs in type from "
-            "the input column it is aggregated from",
-            i);
+            "A state column of a streaming groupby table must keep the type of "
+            "the input column it is aggregated from. Column: {}, state type: "
+            "{}, input type: {}",
+            i,
+            describeType(columns[i]->type()),
+            describeType(factory_.preparedTypes_[i]));
       }
 
       factory_.owner_.stats_.wlock()->addRuntimeStat(
@@ -2387,7 +2405,6 @@ CudfVectorPtr CudfGroupby::finalizeStreamingGroupby() {
   }
 
   // One table per call.
-  recordStatePartitions(*streamingBufferedState_);
   auto result = streamingBufferedState_->drainNextOutput();
   if (!result) {
     streamingBufferedState_.reset();
@@ -2478,26 +2495,18 @@ void CudfGroupby::initialize() {
           queryConfig);
     }
 
-    auto const& cudfConfig = CudfConfig::getInstance();
-    const auto maxBufferedRows = cudfConfig.groupbyMaxPartitionRows.value_or(
-        std::numeric_limits<int32_t>::max());
-    VELOX_CHECK_GT(maxBufferedRows, 0);
     groupbyStates_ = std::make_unique<GroupbyStateFactory>(*this);
     if (isFinalOrSingle) {
-      PartitionedBufferedState::Options options;
-      options.hashSeed = PartitionedBufferedState::hashSeedFor(planNodeId());
-      options.maxRowsPerLeaf = maxBufferedRows;
-      options.maxBytesPerLeaf = cudfConfig.groupbyMaxPartitionBytes.value_or(
-          PartitionedBufferedState::kNoByteLimit);
       partitionedBufferedState_ = std::make_unique<PartitionedBufferedState>(
           groupbyStates_.get(),
           groupbyStates_->keyIndices(),
           PartitionedBufferedState::hashRouter(),
-          options);
+          configuredPartitionOptions(
+              planNodeId(), configuredPartitionRowLimit()));
     } else if (isPartialOutput_) {
       flushableBufferedState_ = std::make_unique<FlushableBufferedState>(
           groupbyStates_.get(),
-          maxBufferedRows,
+          configuredPartitionRowLimit(),
           maxPartialAggregationMemoryUsage_);
     }
   }
@@ -2512,15 +2521,12 @@ void CudfGroupby::initialize() {
     const auto safeCapacity = streamingGroupbySafeCapacity();
     const auto maxPartitionKeys =
         CudfConfig::getInstance().streamingGroupbyMaxPartitionKeys;
-    PartitionedBufferedState::Options options;
-    options.hashSeed = PartitionedBufferedState::hashSeedFor(planNodeId());
-    options.maxRowsPerLeaf = maxPartitionKeys.has_value()
-        ? std::min<size_t>(*maxPartitionKeys, safeCapacity)
-        : safeCapacity;
+    auto options = configuredPartitionOptions(
+        planNodeId(),
+        maxPartitionKeys.has_value()
+            ? std::min<size_t>(*maxPartitionKeys, safeCapacity)
+            : safeCapacity);
     options.hardMaxRowsPerLeaf = safeCapacity;
-    options.maxBytesPerLeaf =
-        CudfConfig::getInstance().groupbyMaxPartitionBytes.value_or(
-            PartitionedBufferedState::kNoByteLimit);
     streamingGroupbyStates_ = std::make_unique<StreamingGroupbyStateFactory>(
         *this, options.maxRowsPerLeaf, options.maxBytesPerLeaf);
     streamingBufferedState_ = std::make_unique<PartitionedBufferedState>(
@@ -2655,21 +2661,10 @@ CudfVectorPtr CudfGroupby::finalizeGroupedStates(
       stream);
 }
 
-void CudfGroupby::recordStatePartitions(const PartitionedBufferedState& state) {
-  if (statePartitionsRecorded_) {
-    return;
-  }
-  statePartitionsRecorded_ = true;
-  recordStatePartitionsStat(state, *stats_.wlock());
-}
-
 RowVectorPtr CudfGroupby::doGetOutput() {
   // Handle partial streaming groupby.
   if (isPartialOutput_ && incrementalAggregationEnabled_) {
-    if (!flushableBufferedState_) {
-      return nullptr;
-    }
-
+    VELOX_CHECK_NOT_NULL(flushableBufferedState_);
     if (auto output = flushableBufferedState_->getOutput(noMoreInput_);
         output.vector) {
       recordPartialFlushStats(output, *stats_.wlock());
@@ -2705,12 +2700,8 @@ RowVectorPtr CudfGroupby::doGetOutput() {
   // At this point isPartialOutput_ is false (handled above) and noMoreInput_
   // is true (guarded by the check above).
   if (incrementalAggregationEnabled_) {
-    if (partitionedBufferedState_) {
-      recordStatePartitions(*partitionedBufferedState_);
-    }
-    auto result = partitionedBufferedState_
-        ? partitionedBufferedState_->drainNextOutput()
-        : nullptr;
+    VELOX_CHECK_NOT_NULL(partitionedBufferedState_);
+    auto result = partitionedBufferedState_->drainNextOutput();
     if (!result) {
       finished_ = true;
     }
@@ -2751,6 +2742,13 @@ void CudfGroupby::doNoMoreInput() {
   Operator::noMoreInput();
   if (isPartialOutput_ && !incrementalAggregationEnabled_ && inputs_.empty()) {
     finished_ = true;
+  }
+  // A first batch that is too large for a streaming table sends a final step
+  // to the regular state, so the state in use is known only now.
+  if (const auto* state = streamingGroupbyEnabled_
+          ? streamingBufferedState_.get()
+          : partitionedBufferedState_.get()) {
+    recordStatePartitionsStat(*state, *stats_.wlock());
   }
 }
 

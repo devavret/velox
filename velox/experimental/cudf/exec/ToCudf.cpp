@@ -40,6 +40,9 @@
 
 #include <cuda.h>
 
+#include <string_view>
+#include <type_traits>
+
 static const std::string kCudfAdapterName = "cuDF";
 
 namespace facebook::velox::cudf_velox {
@@ -444,6 +447,27 @@ CudfConfig& CudfConfig::getInstance() {
   return instance;
 }
 
+namespace {
+
+// Parses 'value', the value of the setting that 'description' names, as a
+// positive integer of type T. Uses tryTo so that a value that is malformed or
+// outside the range of T is a user error, not a folly::ConversionError.
+template <typename T>
+T parsePositiveInteger(std::string_view description, const std::string& value) {
+  const auto parsed = folly::tryTo<T>(value);
+  VELOX_USER_CHECK(
+      parsed.hasValue(),
+      "{} must be {} {}-bit integer: {}",
+      description,
+      std::is_unsigned_v<T> ? "an unsigned" : "a",
+      sizeof(T) * 8,
+      value);
+  VELOX_USER_CHECK_GT(parsed.value(), 0, "{} must be positive", description);
+  return parsed.value();
+}
+
+} // namespace
+
 void CudfConfig::initialize(
     std::unordered_map<std::string, std::string>&& config) {
   if (config.find(kCudfEnabled) != config.end()) {
@@ -496,32 +520,19 @@ void CudfConfig::initialize(
         folly::to<double>(config[kCudfStreamingGroupbyCapacityMultiplier]);
   }
   if (config.find(kCudfStreamingGroupbyMaxPartitionKeys) != config.end()) {
-    const auto& value = config[kCudfStreamingGroupbyMaxPartitionKeys];
-    const auto maxKeys = folly::tryTo<int32_t>(value);
-    VELOX_USER_CHECK(
-        maxKeys.hasValue() && maxKeys.value() > 0,
-        "cuDF streaming groupby partition key limit must be a positive "
-        "integer: {}",
-        value);
-    streamingGroupbyMaxPartitionKeys = maxKeys.value();
+    streamingGroupbyMaxPartitionKeys = parsePositiveInteger<int32_t>(
+        "cuDF streaming groupby partition key limit",
+        config[kCudfStreamingGroupbyMaxPartitionKeys]);
   }
   if (config.find(kCudfGroupbyMaxPartitionRows) != config.end()) {
-    const auto& value = config[kCudfGroupbyMaxPartitionRows];
-    const auto maxRows = folly::tryTo<int32_t>(value);
-    VELOX_USER_CHECK(
-        maxRows.hasValue() && maxRows.value() > 0,
-        "cuDF groupby partition row limit must be a positive integer: {}",
-        value);
-    groupbyMaxPartitionRows = maxRows.value();
+    groupbyMaxPartitionRows = parsePositiveInteger<int32_t>(
+        "cuDF groupby partition row limit",
+        config[kCudfGroupbyMaxPartitionRows]);
   }
   if (config.find(kCudfGroupbyMaxPartitionBytes) != config.end()) {
-    const auto& value = config[kCudfGroupbyMaxPartitionBytes];
-    const auto maxBytes = folly::tryTo<uint64_t>(value);
-    VELOX_USER_CHECK(
-        maxBytes.hasValue() && maxBytes.value() > 0,
-        "cuDF groupby partition byte target must be a positive integer: {}",
-        value);
-    groupbyMaxPartitionBytes = maxBytes.value();
+    groupbyMaxPartitionBytes = parsePositiveInteger<uint64_t>(
+        "cuDF groupby partition byte target",
+        config[kCudfGroupbyMaxPartitionBytes]);
   }
   if (config.find(kCudfFunctionNamePrefix) != config.end()) {
     functionNamePrefix = config[kCudfFunctionNamePrefix];

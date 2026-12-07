@@ -75,25 +75,27 @@ TEST(ConfigTest, rejectsNonPositiveGroupbyPartitionLimits) {
 
   VELOX_ASSERT_USER_THROW(
       initialize(CudfConfig::kCudfStreamingGroupbyMaxPartitionKeys, "0"),
-      "cuDF streaming groupby partition key limit must be a positive "
-      "integer: 0");
+      "(0 vs. 0) cuDF streaming groupby partition key limit must be positive");
   VELOX_ASSERT_USER_THROW(
       initialize(CudfConfig::kCudfStreamingGroupbyMaxPartitionKeys, "many"),
-      "cuDF streaming groupby partition key limit must be a positive "
-      "integer: many");
+      "cuDF streaming groupby partition key limit must be a 32-bit integer: "
+      "many");
   VELOX_ASSERT_USER_THROW(
       initialize(CudfConfig::kCudfGroupbyMaxPartitionRows, "0"),
-      "cuDF groupby partition row limit must be a positive integer: 0");
+      "(0 vs. 0) cuDF groupby partition row limit must be positive");
+  VELOX_ASSERT_USER_THROW(
+      initialize(CudfConfig::kCudfGroupbyMaxPartitionRows, "-5"),
+      "(-5 vs. 0) cuDF groupby partition row limit must be positive");
   VELOX_ASSERT_USER_THROW(
       initialize(CudfConfig::kCudfGroupbyMaxPartitionRows, "3000000000"),
-      "cuDF groupby partition row limit must be a positive integer: "
-      "3000000000");
+      "cuDF groupby partition row limit must be a 32-bit integer: 3000000000");
   VELOX_ASSERT_USER_THROW(
       initialize(CudfConfig::kCudfGroupbyMaxPartitionBytes, "0"),
-      "cuDF groupby partition byte target must be a positive integer: 0");
+      "(0 vs. 0) cuDF groupby partition byte target must be positive");
   VELOX_ASSERT_USER_THROW(
       initialize(CudfConfig::kCudfGroupbyMaxPartitionBytes, "-1"),
-      "cuDF groupby partition byte target must be a positive integer: -1");
+      "cuDF groupby partition byte target must be an unsigned 64-bit "
+      "integer: -1");
 }
 
 TEST(ConfigTest, rejectsNonPositiveBatchConcatTargets) {

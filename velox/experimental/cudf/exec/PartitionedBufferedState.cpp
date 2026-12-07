@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/PartitionedBufferedState.h"
@@ -471,6 +472,26 @@ std::vector<InputChunk> PartitionedBufferedState::route(
     }
   }
   return chunks;
+}
+
+size_t configuredPartitionRowLimit() {
+  const auto maxRows =
+      CudfConfig::getInstance().groupbyMaxPartitionRows.value_or(
+          std::numeric_limits<cudf::size_type>::max());
+  VELOX_CHECK_GT(maxRows, 0);
+  return maxRows;
+}
+
+PartitionedBufferedState::Options configuredPartitionOptions(
+    std::string_view planNodeId,
+    size_t maxRowsPerLeaf) {
+  PartitionedBufferedState::Options options;
+  options.hashSeed = PartitionedBufferedState::hashSeedFor(planNodeId);
+  options.maxRowsPerLeaf = maxRowsPerLeaf;
+  options.maxBytesPerLeaf =
+      CudfConfig::getInstance().groupbyMaxPartitionBytes.value_or(
+          PartitionedBufferedState::kNoByteLimit);
+  return options;
 }
 
 void recordStatePartitionsStat(

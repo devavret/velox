@@ -37,8 +37,8 @@ inline constexpr std::string_view kStreamingGroupbyUsedStat{
     "streamingGroupbyUsed"};
 inline constexpr std::string_view kStreamingGroupbyRebuildsStat{
     "streamingGroupbyRebuilds"};
-// Number of times a streaming_groupby table that reached its limit was split
-// into tables for parts of its hash buckets.
+/// Number of times a streaming_groupby table that reached its limit was split
+/// into tables for parts of its hash buckets.
 inline constexpr std::string_view kStreamingGroupbySplitsStat{
     "streamingGroupbySplits"};
 
@@ -240,10 +240,6 @@ class CudfGroupby : public CudfOperatorBase {
       CudfVectorPtr state,
       std::vector<std::unique_ptr<GroupbyAggregator>>& aggregators);
 
-  // Records the number of partitions of 'state' once, when it is first
-  // drained.
-  void recordStatePartitions(const PartitionedBufferedState& state);
-
   bool initializeStreamingGroupby(
       const RowTypePtr& inputRowSchema,
       const std::vector<VectorPtr>& constants,
@@ -309,9 +305,6 @@ class CudfGroupby : public CudfOperatorBase {
   std::unique_ptr<PartitionedBufferedState> streamingBufferedState_;
   // True once a batch has been added to 'streamingBufferedState_'.
   bool streamingGroupbyUsed_{false};
-  // True once the number of partitions of the state was added to the stats,
-  // which happens when the state is first drained.
-  bool statePartitionsRecorded_{false};
   std::optional<cuda::stream_ref> streamingGroupbyStream_;
   std::unique_ptr<CudaEvent> streamingGroupbyEvent_;
 };

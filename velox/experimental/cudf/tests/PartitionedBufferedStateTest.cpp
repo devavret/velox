@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/PartitionedBufferedState.h"
@@ -29,6 +30,7 @@
 #include <rmm/error.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 
+#include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
 
 #include <algorithm>
@@ -803,6 +805,43 @@ TEST_F(PartitionedBufferedStateTest, operatorsRouteWithDifferentSeeds) {
   EXPECT_THAT(
       rowsPerHalf(downstreamSeed),
       testing::Each(testing::Gt(leaf.num_rows() / 4)));
+}
+
+// The group-by and the distinct operators take the limits of their states from
+// CudfConfig through the same two functions.
+TEST_F(PartitionedBufferedStateTest, configuredLimitsComeFromCudfConfig) {
+  auto& config = CudfConfig::getInstance();
+  const auto savedMaxRows = config.groupbyMaxPartitionRows;
+  const auto savedMaxBytes = config.groupbyMaxPartitionBytes;
+  SCOPE_EXIT {
+    config.groupbyMaxPartitionRows = savedMaxRows;
+    config.groupbyMaxPartitionBytes = savedMaxBytes;
+  };
+
+  {
+    config.groupbyMaxPartitionRows = std::nullopt;
+    config.groupbyMaxPartitionBytes = std::nullopt;
+    EXPECT_EQ(
+        configuredPartitionRowLimit(),
+        std::numeric_limits<cudf::size_type>::max());
+    const auto options = configuredPartitionOptions("7", 1'000);
+    EXPECT_EQ(options.maxRowsPerLeaf, 1'000);
+    EXPECT_EQ(options.maxBytesPerLeaf, PartitionedBufferedState::kNoByteLimit);
+    EXPECT_EQ(options.hashSeed, PartitionedBufferedState::hashSeedFor("7"));
+    EXPECT_EQ(
+        options.hardMaxRowsPerLeaf,
+        std::numeric_limits<cudf::size_type>::max());
+    EXPECT_EQ(options.numBuckets, PartitionedBufferedState::kDefaultNumBuckets);
+  }
+
+  {
+    config.groupbyMaxPartitionRows = 5'000;
+    config.groupbyMaxPartitionBytes = 1'048'576;
+    EXPECT_EQ(configuredPartitionRowLimit(), 5'000);
+    const auto options = configuredPartitionOptions("7", 1'000);
+    EXPECT_EQ(options.maxRowsPerLeaf, 1'000);
+    EXPECT_EQ(options.maxBytesPerLeaf, 1'048'576);
+  }
 }
 
 // cuDF hashes a nested key differently when its batch has nulls, so routing

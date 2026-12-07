@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfDistinct.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
@@ -25,8 +24,6 @@
 #include "velox/exec/HashAggregationStatNames.h"
 
 #include <cudf/stream_compaction.hpp>
-
-#include <limits>
 
 namespace facebook::velox::cudf_velox {
 
@@ -211,27 +208,19 @@ void CudfDistinct::initialize() {
   setupGroupingKeyChannelProjections(
       *aggregationNode_, groupingKeyInputChannels_, groupingKeyOutputChannels_);
 
-  const auto& cudfConfig = CudfConfig::getInstance();
-  const auto maxBufferedRows = cudfConfig.groupbyMaxPartitionRows.value_or(
-      std::numeric_limits<int32_t>::max());
-  VELOX_CHECK_GT(maxBufferedRows, 0);
   distinctStates_ = std::make_unique<DistinctStateFactory>(*this);
   if (isPartialOutput_) {
     flushableBufferedState_ = std::make_unique<FlushableBufferedState>(
         distinctStates_.get(),
-        maxBufferedRows,
+        configuredPartitionRowLimit(),
         maxPartialAggregationMemoryUsage_);
   } else {
-    PartitionedBufferedState::Options options;
-    options.hashSeed = PartitionedBufferedState::hashSeedFor(planNodeId());
-    options.maxRowsPerLeaf = maxBufferedRows;
-    options.maxBytesPerLeaf = cudfConfig.groupbyMaxPartitionBytes.value_or(
-        PartitionedBufferedState::kNoByteLimit);
     partitionedBufferedState_ = std::make_unique<PartitionedBufferedState>(
         distinctStates_.get(),
         distinctStates_->keyIndices(),
         PartitionedBufferedState::hashRouter(),
-        options);
+        configuredPartitionOptions(
+            planNodeId(), configuredPartitionRowLimit()));
   }
 
   aggregationNode_.reset();
@@ -299,11 +288,6 @@ RowVectorPtr CudfDistinct::doGetOutput() {
     return nullptr;
   }
 
-  if (!statePartitionsRecorded_) {
-    statePartitionsRecorded_ = true;
-    recordStatePartitionsStat(*partitionedBufferedState_, *stats_.wlock());
-  }
-
   auto output = partitionedBufferedState_->drainNextOutput();
   if (!output) {
     finished_ = true;
@@ -313,6 +297,9 @@ RowVectorPtr CudfDistinct::doGetOutput() {
 
 void CudfDistinct::doNoMoreInput() {
   Operator::noMoreInput();
+  if (partitionedBufferedState_) {
+    recordStatePartitionsStat(*partitionedBufferedState_, *stats_.wlock());
+  }
 }
 
 void CudfDistinct::doClose() {

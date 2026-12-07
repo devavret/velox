@@ -186,8 +186,12 @@ struct CudfConfig {
   /// final aggregation starts with one table. Splitting keeps the steps in
   /// which the state grows small. Once there is more than one table, every
   /// batch is hash partitioned once, and every table adds a fixed cost per
-  /// batch, so keep the number of tables in the tens. When not set, a table is
-  /// split only when it reaches the most keys that libcudf can hold in one.
+  /// batch, so keep the number of tables in the tens. The limit is compared
+  /// with the keys of a table plus the rows of the batch being added to it,
+  /// since every row of the batch may bring a new key. Set it well above the
+  /// GPU batch size: a limit near the size of a batch splits a table that
+  /// holds few keys. When not set, the limit is the most keys that libcudf can
+  /// hold in one table.
   std::optional<int32_t> streamingGroupbyMaxPartitionKeys;
 
   /// Most rows in one table of the state that a grouped aggregation buffers

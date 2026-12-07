@@ -367,8 +367,24 @@ class PartitionedBufferedState {
   size_t nextLeafToDrain_{0};
 };
 
+/// Returns the row limit that CudfConfig sets for the buffered state of an
+/// aggregation: CudfConfig::groupbyMaxPartitionRows, or the most rows that one
+/// cuDF table holds when it is not set. It is the row limit of a leaf of a
+/// group-by on the regular path and of a distinct, and the flush row limit of
+/// their partial steps.
+size_t configuredPartitionRowLimit();
+
+/// Returns the options that CudfConfig sets for the state of the operator of
+/// the plan node 'planNodeId': the seed of that plan node, the byte target
+/// CudfConfig::groupbyMaxPartitionBytes, and 'maxRowsPerLeaf' as the row
+/// limit.
+PartitionedBufferedState::Options configuredPartitionOptions(
+    std::string_view planNodeId,
+    size_t maxRowsPerLeaf);
+
 /// Adds the number of leaves of 'state' to 'stats' as
-/// kGroupbyStatePartitionsStat.
+/// kGroupbyStatePartitionsStat. The number is final once the operator has all
+/// of its input, so an operator calls this once from noMoreInput().
 void recordStatePartitionsStat(
     const PartitionedBufferedState& state,
     exec::OperatorStats& stats);
