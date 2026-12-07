@@ -47,14 +47,32 @@ class CudfDistinct::DistinctStateFactory final : public BufferedStateFactory {
         owner_.groupingKeyOutputChannels_.end());
   }
 
-  // Returns the key columns of one input batch of the operator, as a chunk
-  // that borrows them.
+  // Returns the key columns of one input batch of the operator. The chunk
+  // borrows them from the batch. When the operator ignores null keys and the
+  // batch has some, the chunk owns a copy of the rows whose keys are all set
+  // instead, and is empty when there is no such row.
   InputChunk prepareInput(CudfVectorPtr rawInput) {
     const auto stream = rawInput->stream();
     const auto keys = rawInput->getTableView().select(
         owner_.groupingKeyInputChannels_.begin(),
         owner_.groupingKeyInputChannels_.end());
-    return makeBorrowedChunk(std::move(rawInput), keys, stream);
+    if (!owner_.ignoreNullKeys_ || !cudf::has_nulls(keys)) {
+      return makeBorrowedChunk(std::move(rawInput), keys, stream);
+    }
+
+    auto keysWithoutNulls = cudf::drop_nulls(
+        keys, keyIndices(), stream, withTempMr(get_output_mr()));
+    const auto numRows = keysWithoutNulls->num_rows();
+    if (numRows == 0) {
+      return InputChunk{};
+    }
+    return makeOwnedChunk(
+        std::make_shared<CudfVector>(
+            owner_.pool(),
+            owner_.outputType_,
+            numRows,
+            std::move(keysWithoutNulls),
+            stream));
   }
 
   std::unique_ptr<BufferedState> create(InputChunk input) override {
@@ -196,6 +214,7 @@ CudfDistinct::CudfDistinct(
           std::nullopt,
           aggregationNode),
       aggregationNode_(aggregationNode),
+      ignoreNullKeys_(aggregationNode->ignoreNullKeys()),
       isPartialOutput_(
           exec::isPartialOutput(aggregationNode->step()) &&
           !hasFinalAggs(aggregationNode->aggregates())),

@@ -719,6 +719,107 @@ TEST_F(AggregationTest, ignoreNullKeys) {
   AssertQueryBuilder(makePlan(true)).assertEmptyResults();
 }
 
+// A distinct that ignores null keys drops every row that has a null in any of
+// its keys, in each step and when its state is split into partitions.
+TEST_F(AggregationTest, distinctIgnoresNullKeys) {
+  constexpr int32_t kBatchRows = 20;
+  std::vector<RowVectorPtr> vectors;
+  for (int32_t batch = 0; batch < 10; ++batch) {
+    vectors.push_back(makeRowVector({
+        // One batch has null keys only.
+        makeFlatVector<int64_t>(
+            kBatchRows,
+            [&](auto row) { return (batch * 7 + row) % 30; },
+            [&](auto row) { return batch == 3 || row % 5 == 0; }),
+        makeFlatVector<std::string>(
+            kBatchRows,
+            [&](auto row) {
+              return fmt::format("a key longer than 12 bytes {}", row % 3);
+            },
+            [&](auto row) { return row % 7 == 3; }),
+    }));
+  }
+  createDuckDbTable(vectors);
+
+  struct {
+    std::vector<std::string> keys;
+    std::string sql;
+  } cases[] = {
+      {{"c0"}, "SELECT DISTINCT c0 FROM tmp WHERE c0 IS NOT NULL"},
+      {{"c0", "c1"},
+       "SELECT DISTINCT c0, c1 FROM tmp "
+       "WHERE c0 IS NOT NULL AND c1 IS NOT NULL"},
+  };
+
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.sql);
+
+    // A partial step keeps its keys until the input ends, since they stay
+    // below its limits.
+    setGroupbyMaxPartitionRows(std::nullopt);
+    assertQuery(
+        PlanBuilder()
+            .values(vectors)
+            .aggregation(
+                testCase.keys,
+                {},
+                {},
+                core::AggregationNode::Step::kPartial,
+                true)
+            .planNode(),
+        testCase.sql);
+
+    // With the limit of 4 rows, the state of a single or final step is split
+    // into partitions.
+    for (const std::optional<int32_t> maxPartitionRows :
+         {std::optional<int32_t>{}, std::optional<int32_t>{4}}) {
+      SCOPED_TRACE(
+          fmt::format("maxPartitionRows {}", maxPartitionRows.value_or(0)));
+      setGroupbyMaxPartitionRows(maxPartitionRows);
+
+      auto runAndCountPartitions = [&](const core::PlanNodePtr& plan) {
+        auto task =
+            AssertQueryBuilder(duckDbQueryRunner_)
+                .maxDrivers(1)
+                .config(
+                    cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+                .plan(plan)
+                .assertResults(testCase.sql);
+        return streamingGroupbyStatSum(
+            task, plan->id(), cudf_velox::kGroupbyStatePartitionsStat);
+      };
+
+      const auto numSinglePartitions = runAndCountPartitions(
+          PlanBuilder()
+              .values(vectors)
+              .aggregation(
+                  testCase.keys,
+                  {},
+                  {},
+                  core::AggregationNode::Step::kSingle,
+                  true)
+              .planNode());
+
+      // The partial step passes the null keys on to the final step.
+      const auto numFinalPartitions =
+          runAndCountPartitions(ignoreNullKeysInFinal(
+              PlanBuilder()
+                  .values(vectors)
+                  .partialAggregation(testCase.keys, {})
+                  .finalAggregation()
+                  .planNode()));
+
+      if (maxPartitionRows.has_value()) {
+        EXPECT_GT(numSinglePartitions, 1);
+        EXPECT_GT(numFinalPartitions, 1);
+      } else {
+        EXPECT_EQ(numSinglePartitions, 1);
+        EXPECT_EQ(numFinalPartitions, 1);
+      }
+    }
+  }
+}
+
 TEST_F(AggregationTest, avgSingleGrouped) {
   auto vectors = makeVectors(rowType_, 10, 100);
   createDuckDbTable(vectors);
