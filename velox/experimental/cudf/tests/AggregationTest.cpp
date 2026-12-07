@@ -2603,6 +2603,150 @@ TEST_F(StreamingGroupbyAggregationTest, splitTablesMergeRepeatedKeys) {
       3);
 }
 
+// Tables with string keys are split at the key limit and at the byte limit.
+// The size of such a table is estimated from the average size of the rows it
+// got, and a split aggregates slices of its string keys into new tables.
+TEST_F(StreamingGroupbyAggregationTest, splitsTablesWithStringKeys) {
+  constexpr int32_t kBatchRows = 32;
+  std::vector<RowVectorPtr> vectors;
+  for (int32_t batch = 0; batch < 20; ++batch) {
+    auto keyAt = [&](auto row) { return (batch * 13 + row * 7) % 200; };
+    vectors.push_back(makeRowVector({
+        // Keys of up to 42 bytes, so some are stored inline in a Velox vector
+        // and some are not. Some keys are null.
+        makeFlatVector<std::string>(
+            kBatchRows,
+            [&](auto row) {
+              const auto key = keyAt(row);
+              return fmt::format("{}{}", std::string(key % 40, 'x'), key);
+            },
+            [&](auto row) { return keyAt(row) % 29 == 0; }),
+        makeFlatVector<int32_t>(
+            kBatchRows, [&](auto row) { return keyAt(row) % 5; }),
+        makeFlatVector<int64_t>(
+            kBatchRows, [&](auto row) { return batch + row; }, nullEvery(11)),
+        makeFlatVector<double>(
+            kBatchRows, [&](auto row) { return (batch + row) * 0.5; }),
+    }));
+  }
+  createDuckDbTable(vectors);
+
+  struct {
+    std::string name;
+    std::optional<int32_t> maxPartitionKeys;
+    std::optional<uint64_t> maxPartitionBytes;
+  } settings[] = {
+      {"key limit", 16, std::nullopt},
+      // About 200 keys with their aggregates do not fit in one table of this
+      // size.
+      {"byte limit", std::nullopt, 4096},
+  };
+
+  struct {
+    std::vector<std::string> keys;
+    std::string sqlKeys;
+  } cases[] = {{{"c0"}, "c0"}, {{"c0", "c1"}, "c0, c1"}};
+
+  for (const auto& setting : settings) {
+    auto& config = cudf_velox::CudfConfig::getInstance();
+    config.streamingGroupbyMaxPartitionKeys = setting.maxPartitionKeys;
+    config.groupbyMaxPartitionBytes = setting.maxPartitionBytes;
+
+    for (const auto& testCase : cases) {
+      SCOPED_TRACE(fmt::format("{}, keys {}", setting.name, testCase.sqlKeys));
+      core::PlanNodeId finalAggId;
+      auto task =
+          AssertQueryBuilder(duckDbQueryRunner_)
+              .maxDrivers(1)
+              .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+              .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+              .plan(
+                  PlanBuilder()
+                      .values(vectors)
+                      .partialAggregation(
+                          testCase.keys,
+                          {"sum(c2)",
+                           "count(c2)",
+                           "min(c2)",
+                           "max(c3)",
+                           "avg(c3)"})
+                      .finalAggregation()
+                      .capturePlanNodeId(finalAggId)
+                      .planNode())
+              .assertResults(
+                  fmt::format(
+                      "SELECT {0}, sum(c2), count(c2), min(c2), max(c3), "
+                      "avg(c3) FROM tmp GROUP BY {0}",
+                      testCase.sqlKeys));
+
+      EXPECT_TRUE(hasStreamingGroupbyStat(
+          task, finalAggId, cudf_velox::kStreamingGroupbyUsedStat));
+      EXPECT_GT(
+          streamingGroupbyStatSum(
+              task, finalAggId, cudf_velox::kStreamingGroupbySplitsStat),
+          0);
+      // The tables are split as far as the limit needs, and not down to the
+      // 1024 hash buckets.
+      const auto numPartitions = streamingGroupbyStatSum(
+          task, finalAggId, cudf_velox::kGroupbyStatePartitionsStat);
+      EXPECT_GT(numPartitions, 1);
+      EXPECT_LE(numPartitions, 64);
+    }
+  }
+}
+
+// The bytes of string keys count toward the byte limit. The tables of this
+// state stay far below the limit when only the room for their slots and sums
+// is counted.
+TEST_F(StreamingGroupbyAggregationTest, byteLimitCountsStringKeyBytes) {
+  constexpr int32_t kBatchRows = 30;
+  constexpr int32_t kNumKeys = 120;
+  std::vector<RowVectorPtr> vectors;
+  for (int32_t batch = 0; batch < 12; ++batch) {
+    vectors.push_back(makeRowVector({
+        // Keys of 300 bytes.
+        makeFlatVector<std::string>(
+            kBatchRows,
+            [&](auto row) {
+              return fmt::format("{:0>300}", (batch * 13 + row * 7) % kNumKeys);
+            }),
+        makeFlatVector<int64_t>(
+            kBatchRows, [&](auto row) { return batch + row; }),
+    }));
+  }
+  createDuckDbTable(vectors);
+  // The keys take about 36 KiB. A table with room for all of them takes less
+  // than 8 KiB without them.
+  cudf_velox::CudfConfig::getInstance().groupbyMaxPartitionBytes = 16 << 10;
+
+  core::PlanNodeId finalAggId;
+  auto task =
+      AssertQueryBuilder(duckDbQueryRunner_)
+          .maxDrivers(1)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+          .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+          .plan(
+              PlanBuilder()
+                  .values(vectors)
+                  .partialAggregation({"c0"}, {"sum(c1)"})
+                  .finalAggregation()
+                  .capturePlanNodeId(finalAggId)
+                  .planNode())
+          .assertResults("SELECT c0, sum(c1) FROM tmp GROUP BY c0");
+
+  EXPECT_TRUE(hasStreamingGroupbyStat(
+      task, finalAggId, cudf_velox::kStreamingGroupbyUsedStat));
+  EXPECT_GT(
+      streamingGroupbyStatSum(
+          task, finalAggId, cudf_velox::kStreamingGroupbySplitsStat),
+      0);
+  const auto numPartitions = streamingGroupbyStatSum(
+      task, finalAggId, cudf_velox::kGroupbyStatePartitionsStat);
+  // At least three tables hold 36 KiB of keys within the limit.
+  EXPECT_GE(numPartitions, 3);
+  EXPECT_LE(numPartitions, 16);
+}
+
 // With null keys ignored, a table can hold no groups at all.
 TEST_F(StreamingGroupbyAggregationTest, ignoreNullKeysWithSplitTables) {
   constexpr int32_t kBatchRows = 8;
