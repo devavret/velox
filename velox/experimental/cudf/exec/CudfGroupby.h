@@ -194,6 +194,9 @@ class CudfGroupby : public CudfOperatorBase {
       exec::DriverCtx* driverCtx,
       std::shared_ptr<const core::AggregationNode> const& aggregationNode);
 
+  /// Defined in CudfGroupby.cpp, where the state factories are complete.
+  ~CudfGroupby() override;
+
   void initialize() override;
 
   bool needsInput() const override {
@@ -216,11 +219,11 @@ class CudfGroupby : public CudfOperatorBase {
   void doClose() override;
 
  private:
-  // Keep the buffered state of this operator: in cuDF tables, and in
+  // Creates the buffered states of this operator: cuDF tables, and
   // streaming_groupby tables for a streaming final aggregation. Defined in
   // CudfGroupby.cpp.
-  class GroupbyBufferedStateOps;
-  class StreamingGroupbyBufferedStateOps;
+  class GroupbyStateFactory;
+  class StreamingGroupbyStateFactory;
 
   CudfVectorPtr doGroupByAggregation(
       cudf::table_view tableView,
@@ -284,20 +287,30 @@ class CudfGroupby : public CudfOperatorBase {
   std::vector<CudfVectorPtr> inputs_;
   TypePtr inputType_;
   RowTypePtr bufferedResultType_;
-  // Buffered state of an incremental partial or intermediate step: one leaf
+  // Prepares the input of an incremental step and creates its buffered
+  // states. Outlives 'flushableBufferedState_' and
+  // 'partitionedBufferedState_', which refer to it.
+  std::unique_ptr<GroupbyStateFactory> groupbyStates_;
+  // Buffered state of an incremental partial or intermediate step: one state
   // that is flushed when it reaches its row or byte limit.
   std::unique_ptr<FlushableBufferedState> flushableBufferedState_;
   // Buffered state of an incremental final or single step: hash-partitioned
-  // leaves that are each kept within the row limit.
+  // leaves that are each kept within the row and byte limits.
   std::unique_ptr<PartitionedBufferedState> partitionedBufferedState_;
 
   std::vector<std::unique_ptr<StreamingGroupbyAggregator>>
       streamingGroupbyAggregators_;
+  // Prepares the input of a streaming final step and creates its buffered
+  // states. Outlives 'streamingBufferedState_', which refers to it.
+  std::unique_ptr<StreamingGroupbyStateFactory> streamingGroupbyStates_;
   // Buffered state of a streaming final step: hash-partitioned
-  // streaming_groupby tables that are each kept within the key limit.
+  // streaming_groupby tables that are each kept within the key and byte
+  // limits.
   std::unique_ptr<PartitionedBufferedState> streamingBufferedState_;
   // True once a batch has been added to 'streamingBufferedState_'.
   bool streamingGroupbyUsed_{false};
+  // True once the number of partitions of the state was added to the stats,
+  // which happens when the state is first drained.
   bool statePartitionsRecorded_{false};
   std::optional<cuda::stream_ref> streamingGroupbyStream_;
   std::unique_ptr<CudaEvent> streamingGroupbyEvent_;

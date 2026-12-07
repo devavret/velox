@@ -1589,57 +1589,38 @@ cudf::column_view GroupbyAggregator::materializeMaskedInput(
   return maskedValues_->view();
 }
 
-namespace {
-
-// One leaf of the buffered aggregation state. Holds exactly one merged
-// kIntermediate state per grouping key.
-struct GroupbyLeafState final : public BufferedState {
-  explicit GroupbyLeafState(InputChunk chunk) : chunk(std::move(chunk)) {}
-
-  InputChunk chunk;
-};
-
-} // namespace
-
-class CudfGroupby::GroupbyBufferedStateOps final : public BufferedStateOps {
+// Creates the buffered states of an incremental aggregation. A state holds
+// one merged intermediate state per grouping key, in one cuDF table with the
+// layout of the buffered result.
+class CudfGroupby::GroupbyStateFactory final : public BufferedStateFactory {
  public:
-  explicit GroupbyBufferedStateOps(CudfGroupby& owner) : owner_(owner) {
-    keyIndices_.reserve(owner_.groupingKeyOutputChannels_.size());
-    for (auto keyIndex : owner_.groupingKeyOutputChannels_) {
-      keyIndices_.push_back(static_cast<cudf::size_type>(keyIndex));
-    }
+  explicit GroupbyStateFactory(CudfGroupby& owner) : owner_(owner) {}
+
+  // Returns the grouping key columns of a chunk.
+  std::vector<cudf::size_type> keyIndices() const {
+    return std::vector<cudf::size_type>(
+        owner_.groupingKeyOutputChannels_.begin(),
+        owner_.groupingKeyOutputChannels_.end());
   }
 
-  InputChunk prepareInput(CudfVectorPtr rawInput) override {
+  // Converts one input batch of the operator into a chunk with the layout of
+  // the buffered result. Returns an empty chunk if the batch has no groups.
+  InputChunk prepareInput(CudfVectorPtr rawInput) {
     auto stream = rawInput->stream();
     auto permutedInputView = rawInput->getTableView().select(
         owner_.aggregationInputChannels_.begin(),
         owner_.aggregationInputChannels_.end());
 
-    if (owner_.isPartialOutput_) {
-      // Handles both kPartial and kIntermediate aggregation steps.
-      auto compacted = owner_.doGroupByAggregation(
-          permutedInputView,
-          owner_.groupingKeyOutputChannels_,
-          owner_.aggregators_,
-          owner_.bufferedResultType_,
-          stream,
-          get_output_mr());
-      return compacted
-          ? makeOwnedChunk(std::move(compacted), owner_.bufferedResultType_)
-          : InputChunk{};
-    }
-
     if (isFinalStep()) {
       // Here we can avoid one initial compaction because the input and buffered
       // result type are the same but possibly permuted. The chunk is merged
-      // into its leaf by one concatenate and re-aggregation, or compacted in
-      // createLeaf() when it starts a leaf.
+      // into its state by one concatenate and re-aggregation, or compacted in
+      // create() when it starts a state.
       //
       // Note: When the input batch has low cardinality, this can result in an
       // InputChunk that doesn't split easily when needed in
-      // PartitionedBufferedState::splitLeafAndAddInput. But that's okay because
-      // it's rare that we get low cardinality data that is not sufficiently
+      // PartitionedBufferedState::splitLeaf(). But that's okay because it's
+      // rare that we get low cardinality data that is not sufficiently
       // compacted in the partial aggregation step that always precedes a final
       // aggregation operator. Avoiding an additional groupby here is more
       // important for performance reasons
@@ -1647,151 +1628,105 @@ class CudfGroupby::GroupbyBufferedStateOps final : public BufferedStateOps {
       // TODO: Investigate introspecting the batch data with lightweight
       // functions like HLL to see if we can make a dynamic runtime decision on
       // pre-compacting the input.
-      return makeBorrowedChunk(
-          std::move(rawInput), owner_.bufferedResultType_, permutedInputView);
+      return makeBorrowedChunk(std::move(rawInput), permutedInputView, stream);
     }
 
-    // kSingle step.
+    // A partial or intermediate step aggregates with the step's own
+    // aggregators, and a single step with the partial ones.
     auto compacted = owner_.doGroupByAggregation(
         permutedInputView,
         owner_.groupingKeyOutputChannels_,
-        owner_.partialAggregators_,
+        owner_.isPartialOutput_ ? owner_.aggregators_
+                                : owner_.partialAggregators_,
         owner_.bufferedResultType_,
         stream,
         get_output_mr());
-    return compacted
-        ? makeOwnedChunk(std::move(compacted), owner_.bufferedResultType_)
-        : InputChunk{};
+    return compacted ? makeOwnedChunk(std::move(compacted)) : InputChunk{};
   }
 
-  size_t estimatedMergedRowUpperBound(
-      const BufferedState& leaf,
-      const InputChunk& input) const override {
-    return asLeafState(leaf).chunk.size() + input.size();
-  }
-
-  uint64_t estimatedMergedBytesUpperBound(
-      const BufferedState& leaf,
-      const InputChunk& input) const override {
-    return asLeafState(leaf).chunk.flatSize + input.flatSize;
-  }
-
-  std::unique_ptr<BufferedState> createLeaf(InputChunk input) override {
-    if (isFinalStep()) {
-      // A final step's input is not compacted in prepareInput(), and a leaf
-      // must hold one merged state per key so that finalizeLeaf() does not
-      // have to regroup.
-      auto compacted = owner_.doGroupByAggregation(
-          input.view,
-          owner_.groupingKeyOutputChannels_,
-          owner_.intermediateAggregators_,
-          owner_.bufferedResultType_,
-          input.stream,
-          get_output_mr());
-      if (!compacted) {
-        return nullptr;
-      }
-      input = makeOwnedChunk(std::move(compacted), owner_.bufferedResultType_);
+  std::unique_ptr<BufferedState> create(InputChunk input) override {
+    if (!isFinalStep()) {
+      return restore(std::move(input));
     }
-    return std::make_unique<GroupbyLeafState>(std::move(input));
-  }
-
-  void addInputToLeaf(BufferedState& leaf, InputChunk input) override {
-    auto& groupbyLeaf = asLeafState(leaf);
-    groupbyLeaf.chunk =
-        mergeChunks(std::move(groupbyLeaf.chunk), std::move(input));
-  }
-
-  size_t releaseMostlyUnusedTables(BufferedState& leaf) override {
-    auto& chunk = asLeafState(leaf).chunk;
-    if (!chunk.onMostlyUnusedTable()) {
-      return 0;
+    // A final step's input is not compacted in prepareInput(), and a state
+    // must hold one merged state per key so that finalize() does not have to
+    // regroup.
+    auto compacted = owner_.doGroupByAggregation(
+        input.view,
+        owner_.groupingKeyOutputChannels_,
+        owner_.intermediateAggregators_,
+        owner_.bufferedResultType_,
+        input.stream,
+        get_output_mr());
+    if (!compacted) {
+      return nullptr;
     }
-    const auto numRows = chunk.size();
-    std::vector<InputChunk> slice;
-    slice.push_back(std::move(chunk));
-    chunk = copyChunks(std::move(slice));
-    return numRows;
+    return std::make_unique<State>(*this, makeOwnedChunk(std::move(compacted)));
   }
 
-  size_t leafRowCount(const BufferedState& leaf) const override {
-    return asLeafState(leaf).chunk.size();
-  }
-
-  uint64_t leafFlatSize(const BufferedState& leaf) const override {
-    return asLeafState(leaf).chunk.flatSize;
-  }
-
-  std::vector<InputChunk> routeInput(
-      const InputChunk& input,
-      const HashRouting& routing) override {
-    return routeChunkByHash(input, routing, get_output_mr());
-  }
-
-  std::vector<std::unique_ptr<BufferedState>> repartitionLeaf(
-      std::unique_ptr<BufferedState> leaf,
-      const HashRouting& routing) override {
-    auto partitions = routeInput(asLeafState(*leaf).chunk, routing);
-    // The partitions are a copy of the leaf's rows.
-    leaf.reset();
-
-    std::vector<std::unique_ptr<BufferedState>> leaves(routing.numTargets());
-    for (int32_t i = 0; i < routing.numTargets(); ++i) {
-      if (!partitions[i].empty()) {
-        leaves[i] =
-            std::make_unique<GroupbyLeafState>(std::move(partitions[i]));
-      }
-    }
-    return leaves;
-  }
-
-  CudfVectorPtr finalizeLeaf(std::unique_ptr<BufferedState> leaf) override {
-    auto chunk = std::move(asLeafState(*leaf).chunk);
-    leaf.reset();
-    // A leaf that is a slice of a table it shares with the other partitions of
-    // a split is copied out, so that the columns can be released one by one.
-    auto state = releaseChunk(std::move(chunk));
-
-    if (owner_.isPartialOutput_) {
-      return state;
-    }
-    auto& finalAggregators =
-        owner_.isSingleStep_ ? owner_.finalAggregators_ : owner_.aggregators_;
-    return owner_.finalizeGroupedStates(std::move(state), finalAggregators);
-  }
-
-  const std::vector<cudf::size_type>& keyIndices() const override {
-    return keyIndices_;
+  std::unique_ptr<BufferedState> restore(InputChunk rows) override {
+    // The rows hold one merged state per key. A slice of a routed table is
+    // copied, so that the table can be released.
+    return std::make_unique<State>(
+        *this,
+        makeOwnedChunk(releaseChunk(
+            std::move(rows), owner_.pool(), owner_.bufferedResultType_)));
   }
 
  private:
-  CudfGroupby& owner_;
-  std::vector<cudf::size_type> keyIndices_;
+  class State final : public BufferedState {
+   public:
+    State(GroupbyStateFactory& factory, InputChunk chunk)
+        : factory_(factory), chunk_(std::move(chunk)) {}
+
+    void add(InputChunk input) override {
+      chunk_ = factory_.mergeChunks(std::move(chunk_), std::move(input));
+    }
+
+    size_t numRows() const override {
+      return chunk_.size();
+    }
+
+    uint64_t flatSize() const override {
+      return chunk_.flatSize;
+    }
+
+    InputChunk takeRows() override {
+      return std::move(chunk_);
+    }
+
+    CudfVectorPtr finalize() override {
+      auto& owner = factory_.owner_;
+      auto state = releaseChunk(
+          std::move(chunk_), owner.pool(), owner.bufferedResultType_);
+      if (!state || owner.isPartialOutput_) {
+        return state;
+      }
+      auto& finalAggregators =
+          owner.isSingleStep_ ? owner.finalAggregators_ : owner.aggregators_;
+      return owner.finalizeGroupedStates(std::move(state), finalAggregators);
+    }
+
+   private:
+    GroupbyStateFactory& factory_;
+    // One merged state per grouping key, in a vector that the chunk owns.
+    InputChunk chunk_;
+  };
 
   bool isFinalStep() const {
     return !owner_.isPartialOutput_ && !owner_.isSingleStep_;
   }
 
-  GroupbyLeafState& asLeafState(BufferedState& leaf) const {
-    return static_cast<GroupbyLeafState&>(leaf);
-  }
-
-  const GroupbyLeafState& asLeafState(const BufferedState& leaf) const {
-    return static_cast<const GroupbyLeafState&>(leaf);
-  }
-
-  // Merges the incoming chunk 'right' into the leaf chunk 'left' with one
+  // Merges the incoming chunk 'right' into the state's chunk 'left' with one
   // concatenate and re-aggregation.
   InputChunk mergeChunks(InputChunk left, InputChunk right) const {
     VELOX_CHECK(!left.empty());
     VELOX_CHECK(!right.empty());
 
     if (isFinalStep()) {
-      // The owner is null if the leaf's chunk is a slice of the table of a
-      // split.
       common::testutil::TestValue::adjust(
-          "facebook::velox::cudf_velox::CudfGroupby::GroupbyBufferedStateOps::mergeChunks::beforeConcatenate",
-          &left.owner);
+          "facebook::velox::cudf_velox::CudfGroupby::GroupbyStateFactory::mergeChunks::beforeConcatenate",
+          &left.vector);
     }
     auto stream = left.stream;
     std::unique_ptr<cudf::table> concatenatedTable;
@@ -1810,8 +1745,8 @@ class CudfGroupby::GroupbyBufferedStateOps final : public BufferedStateOps {
     right = InputChunk{};
     if (isFinalStep()) {
       common::testutil::TestValue::adjust(
-          "facebook::velox::cudf_velox::CudfGroupby::GroupbyBufferedStateOps::mergeChunks::beforeAggregate",
-          &left.owner);
+          "facebook::velox::cudf_velox::CudfGroupby::GroupbyStateFactory::mergeChunks::beforeAggregate",
+          &left.vector);
     }
 
     auto merged = owner_.doGroupByAggregation(
@@ -1821,275 +1756,242 @@ class CudfGroupby::GroupbyBufferedStateOps final : public BufferedStateOps {
         owner_.bufferedResultType_,
         stream,
         get_output_mr());
-    return merged
-        ? makeOwnedChunk(std::move(merged), owner_.bufferedResultType_)
-        : InputChunk{};
+    return merged ? makeOwnedChunk(std::move(merged)) : InputChunk{};
   }
+
+  CudfGroupby& owner_;
 };
 
-namespace {
-
-// One leaf of the buffered state of a streaming final aggregation: one libcudf
-// streaming_groupby table.
-struct StreamingGroupbyLeafState final : public BufferedState {
-  std::unique_ptr<cudf::groupby::streaming_groupby> groupby;
-  // max_distinct_keys of 'groupby'.
-  size_t capacity{0};
-  // Flat size and rows of the chunks that were aggregated into 'groupby'.
-  uint64_t inputBytes{0};
-  size_t inputRows{0};
-};
-
-} // namespace
-
-// Keeps the buffered state of a streaming final aggregation in
-// streaming_groupby tables. A chunk is a prepared input: the grouping keys,
-// then the columns that the streaming requests read.
-class CudfGroupby::StreamingGroupbyBufferedStateOps final
-    : public BufferedStateOps {
+// Creates the buffered states of a streaming final aggregation. A state is one
+// libcudf streaming_groupby table. A chunk is a prepared input: the grouping
+// keys, then the columns that the streaming requests read.
+class CudfGroupby::StreamingGroupbyStateFactory final
+    : public BufferedStateFactory {
  public:
-  StreamingGroupbyBufferedStateOps(
+  // 'maxKeysPerLeaf' and 'maxBytesPerLeaf' are the limits of the
+  // PartitionedBufferedState that holds the states.
+  StreamingGroupbyStateFactory(
       CudfGroupby& owner,
       size_t maxKeysPerLeaf,
       uint64_t maxBytesPerLeaf)
       : owner_(owner),
         maxKeysPerLeaf_(maxKeysPerLeaf),
-        maxBytesPerLeaf_(maxBytesPerLeaf) {
+        maxBytesPerLeaf_(maxBytesPerLeaf) {}
+
+  // Returns the grouping key columns of a chunk.
+  std::vector<cudf::size_type> keyIndices() const {
     // makeStreamingGroupbyInputView() puts the keys first.
-    keyIndices_.resize(owner_.groupingKeyInputChannels_.size());
-    std::iota(keyIndices_.begin(), keyIndices_.end(), 0);
+    std::vector<cudf::size_type> keyIndices(numKeys());
+    std::iota(keyIndices.begin(), keyIndices.end(), 0);
+    return keyIndices;
   }
 
-  InputChunk prepareInput(CudfVectorPtr rawInput) override {
+  // Converts one input batch of the operator into a chunk that borrows it.
+  InputChunk prepareInput(CudfVectorPtr rawInput) {
     const auto stream = stateStream();
     const auto view =
         owner_.makeStreamingGroupbyInputView(rawInput->getTableView(), stream);
     if (preparedTypes_.empty()) {
       setPreparedTypes(view);
     }
-    const auto flatSize = rawInput->estimateFlatSize();
-    return InputChunk{
-        rawInput->pool(),
-        nullptr,
-        view,
-        stream,
-        std::move(rawInput),
-        nullptr,
-        flatSize};
+    return makeBorrowedChunk(std::move(rawInput), view, stream);
   }
 
-  size_t estimatedMergedRowUpperBound(
-      const BufferedState& leaf,
+  std::optional<SizeBound> newStateSizeUpperBound(
       const InputChunk& input) const override {
-    return leafRowCount(leaf) + input.size();
-  }
-
-  uint64_t estimatedMergedBytesUpperBound(
-      const BufferedState& leaf,
-      const InputChunk& input) const override {
-    const auto& state = asLeafState(leaf);
-    // A table that takes the input needs room for every input row, as if
-    // none of them had a key that it already holds.
-    const auto numKeys = leafRowCount(leaf) + input.size();
-    return tableBytes(std::max(state.capacity, numKeys)) +
-        keyBytes(
-               numKeys,
-               state.inputBytes + input.flatSize,
-               state.inputRows + input.size());
-  }
-
-  std::optional<LeafSizeBound> newLeafSizeUpperBound(
-      const InputChunk& input) const override {
-    // createLeaf() allocates a table with room for every input row before
-    // it has seen their keys.
-    return LeafSizeBound{
+    // A new state allocates a table with room for every input row before it
+    // has seen their keys.
+    return SizeBound{
         input.size(),
         tableBytes(input.size()) +
             keyBytes(input.size(), input.flatSize, input.size())};
   }
 
-  std::unique_ptr<BufferedState> createLeaf(InputChunk input) override {
-    auto leaf = std::make_unique<StreamingGroupbyLeafState>();
-    leaf->inputBytes = input.flatSize;
-    leaf->inputRows = input.size();
-    // max_distinct_keys is a logical capacity. libcudf's 0.5 cuco load factor
-    // allocates roughly two physical hash slots per logical key. The
-    // configured multiplier controls both this initial logical headroom and
-    // subsequent geometric growth, within the byte limit.
-    leaf->capacity = limitCapacityByBytes(
-        limitHeadroomByKeys(
-            scaleStreamingGroupbyCapacity(
-                input.size(),
-                capacityMultiplier(),
-                streamingGroupbySafeCapacity()),
-            input.size()),
-        input.size(),
-        *leaf);
-    leaf->groupby = owner_.createStreamingGroupby(leaf->capacity);
-    leaf->groupby->aggregate(input.view, input.stream);
-    return leaf;
+  std::unique_ptr<BufferedState> create(InputChunk input) override {
+    return std::make_unique<State>(*this, std::move(input));
   }
 
-  void addInputToLeaf(BufferedState& leaf, InputChunk input) override {
-    auto& state = asLeafState(leaf);
-    const auto requiredCapacity = leafRowCount(leaf) + input.size();
-    state.inputBytes += input.flatSize;
-    state.inputRows += input.size();
-    if (requiredCapacity <= state.capacity) {
-      state.groupby->aggregate(input.view, input.stream);
-      return;
-    }
-
-    const auto safeCapacity = streamingGroupbySafeCapacity();
-    VELOX_CHECK_LE(requiredCapacity, safeCapacity);
-    const auto geometricCapacity = scaleStreamingGroupbyCapacity(
-        state.capacity, capacityMultiplier(), safeCapacity);
-    // Growing geometrically must not be what takes the table past the byte
-    // limit.
-    const auto newCapacity = limitCapacityByBytes(
-        limitHeadroomByKeys(
-            std::min(
-                std::max(requiredCapacity, geometricCapacity), safeCapacity),
-            requiredCapacity),
-        requiredCapacity,
-        state);
-
-    // Overflow invalidates streaming_groupby. Grow transactionally before
-    // insertion, aggregate the new batch into the replacement, then merge the
-    // old valid state. The conservative distinct+rows bound guarantees that
-    // neither operation can overflow the replacement.
-    auto replacement = owner_.createStreamingGroupby(newCapacity);
-    replacement->aggregate(input.view, input.stream);
-    replacement->merge(*state.groupby, input.stream);
-    // streaming_groupby's destructor has no stream parameter. Ensure the
-    // merge has finished reading the old persistent state before dropping it.
-    input.stream.sync();
-    state.groupby = std::move(replacement);
-    state.capacity = newCapacity;
-
-    owner_.stats_.wlock()->addRuntimeStat(
-        std::string{kStreamingGroupbyRebuildsStat}, RuntimeCounter(1));
-  }
-
-  size_t leafRowCount(const BufferedState& leaf) const override {
-    return static_cast<size_t>(asLeafState(leaf).groupby->distinct_keys());
-  }
-
-  uint64_t leafFlatSize(const BufferedState& leaf) const override {
-    const auto& state = asLeafState(leaf);
-    return tableBytes(state.capacity) +
-        keyBytes(leafRowCount(leaf), state.inputBytes, state.inputRows);
-  }
-
-  std::vector<InputChunk> routeInput(
-      const InputChunk& input,
-      const HashRouting& routing) override {
-    return routeChunkByHash(input, routing, get_temp_mr());
-  }
-
-  std::vector<std::unique_ptr<BufferedState>> repartitionLeaf(
-      std::unique_ptr<BufferedState> leaf,
-      const HashRouting& routing) override {
-    std::vector<std::unique_ptr<BufferedState>> children(routing.numTargets());
-
-    auto [groupKeys, results] =
-        finalizeAndRelease(std::move(leaf), get_temp_mr());
-    if (!groupKeys) {
-      return children;
-    }
-
-    // Every streaming request merges states, so the groups of a table can be
-    // added to another table like an input batch. They have the layout of a
-    // prepared input: the keys, then one state column per request.
-    auto columns = groupKeys->release();
-    for (auto& result : results) {
-      VELOX_CHECK_EQ(result.results.size(), 1);
-      columns.push_back(std::move(result.results[0]));
-    }
-    VELOX_CHECK_EQ(columns.size(), preparedTypes_.size());
-    for (size_t i = 0; i < columns.size(); ++i) {
-      VELOX_CHECK(
-          columns[i]->type() == preparedTypes_[i],
-          "State column {} of a streaming groupby table differs in type from "
-          "the input column it is aggregated from",
-          i);
-    }
-    // Only this chunk holds the table, so nothing counts its rows in use.
-    auto table = std::make_shared<SharedTable>(
-        std::make_unique<cudf::table>(std::move(columns)), nullptr);
-    const auto flatSize = table->table().alloc_size();
-    InputChunk state{
-        owner_.pool(),
-        nullptr,
-        table->table().view(),
-        stateStream(),
-        nullptr,
-        std::move(table),
-        flatSize};
-
-    auto parts = routeInput(state, routing);
-    // The parts are a copy of the groups.
-    state = InputChunk{};
-    for (size_t i = 0; i < parts.size(); ++i) {
-      if (!parts[i].empty()) {
-        children[i] = createLeaf(std::move(parts[i]));
-      }
-    }
-
-    owner_.stats_.wlock()->addRuntimeStat(
-        std::string{kStreamingGroupbySplitsStat}, RuntimeCounter(1));
-    return children;
-  }
-
-  CudfVectorPtr finalizeLeaf(std::unique_ptr<BufferedState> leaf) override {
-    auto [groupKeys, results] =
-        finalizeAndRelease(std::move(leaf), get_output_mr());
-    if (!groupKeys) {
-      return nullptr;
-    }
-
-    const auto stream = stateStream();
-    auto outputColumns = groupKeys->release();
-    outputColumns.reserve(
-        outputColumns.size() + owner_.streamingGroupbyAggregators_.size());
-    for (const auto& aggregator : owner_.streamingGroupbyAggregators_) {
-      outputColumns.push_back(
-          aggregator->makeOutputColumn(results, stream, get_output_mr()));
-    }
-
-    auto resultTable = std::make_unique<cudf::table>(std::move(outputColumns));
-    const auto numRows = resultTable->num_rows();
-    return std::make_shared<cudf_velox::CudfVector>(
-        owner_.pool(),
-        owner_.outputType_,
-        numRows,
-        std::move(resultTable),
-        stream);
-  }
-
-  const std::vector<cudf::size_type>& keyIndices() const override {
-    return keyIndices_;
+  std::unique_ptr<BufferedState> restore(InputChunk rows) override {
+    // Every streaming request merges states, so the groups of a table are
+    // added to another table like an input batch.
+    return create(std::move(rows));
   }
 
  private:
-  using FinalizedTable = std::pair<
-      std::unique_ptr<cudf::table>,
-      std::vector<cudf::groupby::aggregation_result>>;
+  class State final : public BufferedState {
+   public:
+    State(StreamingGroupbyStateFactory& factory, InputChunk input)
+        : factory_(factory),
+          inputBytes_(input.flatSize),
+          inputRows_(input.size()) {
+      // max_distinct_keys is a logical capacity. libcudf's 0.5 cuco load
+      // factor allocates roughly two physical hash slots per logical key. The
+      // configured multiplier controls both this initial logical headroom and
+      // subsequent geometric growth, within the byte limit.
+      capacity_ = factory_.limitCapacityByBytes(
+          factory_.limitHeadroomByKeys(
+              scaleStreamingGroupbyCapacity(
+                  input.size(),
+                  factory_.capacityMultiplier(),
+                  streamingGroupbySafeCapacity()),
+              input.size()),
+          input.size(),
+          inputBytes_,
+          inputRows_);
+      groupby_ = factory_.owner_.createStreamingGroupby(capacity_);
+      groupby_->aggregate(input.view, input.stream);
+    }
 
-  CudfGroupby& owner_;
-  // The keys that a table may hold before it is split, unless it is down to a
-  // single hash bucket.
-  const size_t maxKeysPerLeaf_;
-  const uint64_t maxBytesPerLeaf_;
-  std::vector<cudf::size_type> keyIndices_;
-  // Column types of a prepared input.
-  std::vector<cudf::data_type> preparedTypes_;
-  // Bits that libcudf allocates for every key of a table's capacity: two hash
-  // slots at its 0.5 load factor, the location of the key, and a value and a
-  // validity bit for every request.
-  uint64_t capacityBits_{0};
-  // Bits of one stored key, when every key column has a fixed width.
-  std::optional<uint64_t> fixedKeyBits_;
+    void add(InputChunk input) override {
+      const auto requiredCapacity = numRows() + input.size();
+      inputBytes_ += input.flatSize;
+      inputRows_ += input.size();
+      if (requiredCapacity <= capacity_) {
+        groupby_->aggregate(input.view, input.stream);
+        return;
+      }
+
+      const auto safeCapacity = streamingGroupbySafeCapacity();
+      VELOX_CHECK_LE(requiredCapacity, safeCapacity);
+      const auto geometricCapacity = scaleStreamingGroupbyCapacity(
+          capacity_, factory_.capacityMultiplier(), safeCapacity);
+      // Growing geometrically must not be what takes the table past the byte
+      // limit.
+      const auto newCapacity = factory_.limitCapacityByBytes(
+          factory_.limitHeadroomByKeys(
+              std::min(
+                  std::max(requiredCapacity, geometricCapacity), safeCapacity),
+              requiredCapacity),
+          requiredCapacity,
+          inputBytes_,
+          inputRows_);
+
+      // Overflow invalidates streaming_groupby. Grow transactionally before
+      // insertion, aggregate the new batch into the replacement, then merge
+      // the old valid state. The conservative distinct+rows bound guarantees
+      // that neither operation can overflow the replacement.
+      auto replacement = factory_.owner_.createStreamingGroupby(newCapacity);
+      replacement->aggregate(input.view, input.stream);
+      replacement->merge(*groupby_, input.stream);
+      // streaming_groupby's destructor has no stream parameter. Ensure the
+      // merge has finished reading the old persistent state before dropping
+      // it.
+      input.stream.sync();
+      groupby_ = std::move(replacement);
+      capacity_ = newCapacity;
+
+      factory_.owner_.stats_.wlock()->addRuntimeStat(
+          std::string{kStreamingGroupbyRebuildsStat}, RuntimeCounter(1));
+    }
+
+    size_t numRows() const override {
+      return static_cast<size_t>(groupby_->distinct_keys());
+    }
+
+    uint64_t flatSize() const override {
+      return factory_.tableBytes(capacity_) +
+          factory_.keyBytes(numRows(), inputBytes_, inputRows_);
+    }
+
+    uint64_t flatSizeWith(const InputChunk& input) const override {
+      // A table that takes the input needs room for every input row, as if
+      // none of them had a key that it already holds.
+      const auto numKeys = numRows() + input.size();
+      return factory_.tableBytes(std::max(capacity_, numKeys)) +
+          factory_.keyBytes(
+              numKeys, inputBytes_ + input.flatSize, inputRows_ + input.size());
+    }
+
+    InputChunk takeRows() override {
+      auto [groupKeys, results] = finalizeAndRelease(get_temp_mr());
+      if (!groupKeys) {
+        return InputChunk{};
+      }
+
+      // The groups have the layout of a prepared input: the keys, then one
+      // state column per request.
+      auto columns = groupKeys->release();
+      for (auto& result : results) {
+        VELOX_CHECK_EQ(result.results.size(), 1);
+        columns.push_back(std::move(result.results[0]));
+      }
+      VELOX_CHECK_EQ(columns.size(), factory_.preparedTypes_.size());
+      for (size_t i = 0; i < columns.size(); ++i) {
+        VELOX_CHECK(
+            columns[i]->type() == factory_.preparedTypes_[i],
+            "State column {} of a streaming groupby table differs in type from "
+            "the input column it is aggregated from",
+            i);
+      }
+
+      factory_.owner_.stats_.wlock()->addRuntimeStat(
+          std::string{kStreamingGroupbySplitsStat}, RuntimeCounter(1));
+      return makeTableChunk(
+          std::make_unique<cudf::table>(std::move(columns)),
+          factory_.stateStream());
+    }
+
+    CudfVectorPtr finalize() override {
+      auto [groupKeys, results] = finalizeAndRelease(get_output_mr());
+      if (!groupKeys) {
+        return nullptr;
+      }
+
+      auto& owner = factory_.owner_;
+      const auto stream = factory_.stateStream();
+      auto outputColumns = groupKeys->release();
+      outputColumns.reserve(
+          outputColumns.size() + owner.streamingGroupbyAggregators_.size());
+      for (const auto& aggregator : owner.streamingGroupbyAggregators_) {
+        outputColumns.push_back(
+            aggregator->makeOutputColumn(results, stream, get_output_mr()));
+      }
+
+      auto resultTable =
+          std::make_unique<cudf::table>(std::move(outputColumns));
+      const auto numRows = resultTable->num_rows();
+      return std::make_shared<cudf_velox::CudfVector>(
+          owner.pool(),
+          owner.outputType_,
+          numRows,
+          std::move(resultTable),
+          stream);
+    }
+
+   private:
+    using FinalizedTable = std::pair<
+        std::unique_ptr<cudf::table>,
+        std::vector<cudf::groupby::aggregation_result>>;
+
+    // Releases the table and returns its keys and results, allocated from
+    // 'mr'. Returns no keys for a table without groups, as one that only saw
+    // rows with null keys while those are ignored.
+    FinalizedTable finalizeAndRelease(rmm::device_async_resource_ref mr) {
+      auto groupby = std::move(groupby_);
+      const auto stream = factory_.stateStream();
+      if (groupby->distinct_keys() == 0) {
+        // streaming_groupby's destructor has no stream parameter. Wait for
+        // the aggregations that still read the table.
+        stream.sync();
+        return {};
+      }
+      // Releases the lookup structures before it allocates the output, and
+      // orders the release of the rest after the output on 'stream'.
+      return std::move(*groupby).finalize_and_release(stream, withTempMr(mr));
+    }
+
+    StreamingGroupbyStateFactory& factory_;
+    std::unique_ptr<cudf::groupby::streaming_groupby> groupby_;
+    // max_distinct_keys of 'groupby_'.
+    size_t capacity_{0};
+    // Flat size and rows of the chunks that were aggregated into 'groupby_'.
+    uint64_t inputBytes_{0};
+    size_t inputRows_{0};
+  };
+
+  size_t numKeys() const {
+    return owner_.groupingKeyInputChannels_.size();
+  }
 
   void setPreparedTypes(cudf::table_view prepared) {
     preparedTypes_.reserve(prepared.num_columns());
@@ -2101,7 +2003,7 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
       preparedTypes_.push_back(type);
       const auto valueBits =
           cudf::is_fixed_width(type) ? cudf::size_of(type) * 8 + 1 : 0;
-      if (i < keyIndices_.size()) {
+      if (i < numKeys()) {
         keyBits += valueBits;
         fixedWidthKeys &= cudf::is_fixed_width(type);
       } else {
@@ -2142,29 +2044,22 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
   }
 
   // Returns 'capacity' lowered to what keeps a table of 'numKeys' keys within
-  // the byte limit, but not below 'numKeys'.
+  // the byte limit, but not below 'numKeys'. 'inputBytes' and 'inputRows' are
+  // the flat size and rows of the chunks aggregated into the table.
   size_t limitCapacityByBytes(
       size_t capacity,
       size_t numKeys,
-      const StreamingGroupbyLeafState& leaf) const {
+      uint64_t inputBytes,
+      size_t inputRows) const {
     if (maxBytesPerLeaf_ == PartitionedBufferedState::kNoByteLimit) {
       return capacity;
     }
-    const auto keys = keyBytes(numKeys, leaf.inputBytes, leaf.inputRows);
+    const auto keys = keyBytes(numKeys, inputBytes, inputRows);
     const auto tableBudget =
         maxBytesPerLeaf_ > keys ? maxBytesPerLeaf_ - keys : 0;
     const auto maxCapacity = static_cast<size_t>(
         static_cast<double>(tableBudget) * 8 / capacityBits_);
     return std::max(numKeys, std::min(capacity, maxCapacity));
-  }
-
-  StreamingGroupbyLeafState& asLeafState(BufferedState& leaf) const {
-    return static_cast<StreamingGroupbyLeafState&>(leaf);
-  }
-
-  const StreamingGroupbyLeafState& asLeafState(
-      const BufferedState& leaf) const {
-    return static_cast<const StreamingGroupbyLeafState&>(leaf);
   }
 
   // All tables are updated on the stream of the first input batch.
@@ -2177,25 +2072,19 @@ class CudfGroupby::StreamingGroupbyBufferedStateOps final
     return CudfConfig::getInstance().streamingGroupbyCapacityMultiplier;
   }
 
-  // Releases the table of 'leaf' and returns its keys and results, allocated
-  // from 'mr'. Returns no keys for a table without groups, as one that only
-  // saw rows with null keys while those are ignored.
-  FinalizedTable finalizeAndRelease(
-      std::unique_ptr<BufferedState> leaf,
-      rmm::device_async_resource_ref mr) {
-    auto& state = asLeafState(*leaf);
-    const auto stream = stateStream();
-    if (state.groupby->distinct_keys() == 0) {
-      // streaming_groupby's destructor has no stream parameter. Wait for the
-      // aggregations that still read the table.
-      stream.sync();
-      return {};
-    }
-    // Releases the lookup structures before it allocates the output, and
-    // orders the release of the rest after the output on 'stream'.
-    return std::move(*state.groupby)
-        .finalize_and_release(stream, withTempMr(mr));
-  }
+  CudfGroupby& owner_;
+  // The keys that a table may hold before it is split, unless it is down to a
+  // single hash bucket.
+  const size_t maxKeysPerLeaf_;
+  const uint64_t maxBytesPerLeaf_;
+  // Column types of a prepared input.
+  std::vector<cudf::data_type> preparedTypes_;
+  // Bits that libcudf allocates for every key of a table's capacity: two hash
+  // slots at its 0.5 load factor, the location of the key, and a value and a
+  // validity bit for every request.
+  uint64_t capacityBits_{0};
+  // Bits of one stored key, when every key column has a fixed width.
+  std::optional<uint64_t> fixedKeyBits_;
 };
 
 std::vector<std::unique_ptr<GroupbyAggregator>> toGroupbyAggregators(
@@ -2434,7 +2323,8 @@ void CudfGroupby::computeFinalGroupbyStreaming(CudfVectorPtr input) {
   if (!streamingGroupbyUsed_ && inputRows > safeCapacity) {
     streamingGroupbyEnabled_ = false;
     streamingBufferedState_.reset();
-    partitionedBufferedState_->addInput(std::move(input));
+    partitionedBufferedState_->addInput(
+        groupbyStates_->prepareInput(std::move(input)));
     return;
   }
   VELOX_USER_CHECK_LE(
@@ -2470,11 +2360,12 @@ void CudfGroupby::computeFinalGroupbyStreaming(CudfVectorPtr input) {
     }
   };
   try {
-    // The state prepares the batch, takes it to the tables of its keys and
+    // The state takes the prepared batch to the tables of its keys and
     // aggregates it there. A table that would pass its key limit is split
     // first. 'input' stays referenced here so that it is released after its
     // deallocation has been ordered below.
-    streamingBufferedState_->addInput(input);
+    streamingBufferedState_->addInput(
+        streamingGroupbyStates_->prepareInput(input));
     if (!streamingGroupbyUsed_) {
       streamingGroupbyUsed_ = true;
       auto lockedStats = stats_.wlock();
@@ -2591,6 +2482,7 @@ void CudfGroupby::initialize() {
     const auto maxBufferedRows = cudfConfig.groupbyMaxPartitionRows.value_or(
         std::numeric_limits<int32_t>::max());
     VELOX_CHECK_GT(maxBufferedRows, 0);
+    groupbyStates_ = std::make_unique<GroupbyStateFactory>(*this);
     if (isFinalOrSingle) {
       PartitionedBufferedState::Options options;
       options.hashSeed = PartitionedBufferedState::hashSeedFor(planNodeId());
@@ -2598,10 +2490,13 @@ void CudfGroupby::initialize() {
       options.maxBytesPerLeaf = cudfConfig.groupbyMaxPartitionBytes.value_or(
           PartitionedBufferedState::kNoByteLimit);
       partitionedBufferedState_ = std::make_unique<PartitionedBufferedState>(
-          std::make_unique<GroupbyBufferedStateOps>(*this), options);
+          groupbyStates_.get(),
+          groupbyStates_->keyIndices(),
+          PartitionedBufferedState::hashRouter(),
+          options);
     } else if (isPartialOutput_) {
       flushableBufferedState_ = std::make_unique<FlushableBufferedState>(
-          std::make_unique<GroupbyBufferedStateOps>(*this),
+          groupbyStates_.get(),
           maxBufferedRows,
           maxPartialAggregationMemoryUsage_);
     }
@@ -2626,9 +2521,12 @@ void CudfGroupby::initialize() {
     options.maxBytesPerLeaf =
         CudfConfig::getInstance().groupbyMaxPartitionBytes.value_or(
             PartitionedBufferedState::kNoByteLimit);
+    streamingGroupbyStates_ = std::make_unique<StreamingGroupbyStateFactory>(
+        *this, options.maxRowsPerLeaf, options.maxBytesPerLeaf);
     streamingBufferedState_ = std::make_unique<PartitionedBufferedState>(
-        std::make_unique<StreamingGroupbyBufferedStateOps>(
-            *this, options.maxRowsPerLeaf, options.maxBytesPerLeaf),
+        streamingGroupbyStates_.get(),
+        streamingGroupbyStates_->keyIndices(),
+        PartitionedBufferedState::hashRouter(),
         options);
   }
 
@@ -2658,10 +2556,12 @@ void CudfGroupby::doAddInput(RowVectorPtr input) {
   }
 
   if (incrementalAggregationEnabled_) {
+    const auto numInputRows = cudfInput->size();
+    auto prepared = groupbyStates_->prepareInput(std::move(cudfInput));
     if (isPartialOutput_) {
-      flushableBufferedState_->addInput(std::move(cudfInput));
+      flushableBufferedState_->addInput(std::move(prepared), numInputRows);
     } else {
-      partitionedBufferedState_->addInput(std::move(cudfInput));
+      partitionedBufferedState_->addInput(std::move(prepared));
     }
     return;
   }
@@ -2760,15 +2660,7 @@ void CudfGroupby::recordStatePartitions(const PartitionedBufferedState& state) {
     return;
   }
   statePartitionsRecorded_ = true;
-  auto lockedStats = stats_.wlock();
-  lockedStats->addRuntimeStat(
-      std::string{kGroupbyStatePartitionsStat},
-      RuntimeCounter(static_cast<int64_t>(state.numLeaves())));
-  if (state.numCopiedOutRows() > 0) {
-    lockedStats->addRuntimeStat(
-        std::string{kGroupbyStateCopiedOutRowsStat},
-        RuntimeCounter(static_cast<int64_t>(state.numCopiedOutRows())));
-  }
+  recordStatePartitionsStat(state, *stats_.wlock());
 }
 
 RowVectorPtr CudfGroupby::doGetOutput() {
@@ -2868,14 +2760,17 @@ void CudfGroupby::doClose() {
     // that an asynchronous aggregate or merge may still reference.
     streamingGroupbyStream_->sync();
   }
-  // Each buffered state refers to its aggregators, so drop the state first.
+  // Each buffered state refers to its factory and its aggregators, so drop
+  // the state first.
   streamingBufferedState_.reset();
+  streamingGroupbyStates_.reset();
   streamingGroupbyEvent_.reset();
   streamingGroupbyStream_.reset();
   streamingGroupbyAggregators_.clear();
   inputs_.clear();
   flushableBufferedState_.reset();
   partitionedBufferedState_.reset();
+  groupbyStates_.reset();
   aggregators_.clear();
   intermediateAggregators_.clear();
   partialAggregators_.clear();
@@ -2886,5 +2781,7 @@ void CudfGroupby::doClose() {
 bool CudfGroupby::isFinished() {
   return finished_;
 }
+
+CudfGroupby::~CudfGroupby() = default;
 
 } // namespace facebook::velox::cudf_velox

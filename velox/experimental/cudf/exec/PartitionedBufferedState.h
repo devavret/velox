@@ -21,6 +21,7 @@
 #include <cudf/partitioning.hpp>
 
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -35,15 +36,9 @@ struct OperatorStats;
 namespace facebook::velox::cudf_velox {
 
 /// Number of hash partitions that the buffered state of a final or single
-/// grouped aggregation had when its input ended.
+/// grouped aggregation or distinct had when its input ended.
 inline constexpr std::string_view kGroupbyStatePartitionsStat{
     "groupbyStatePartitions"};
-
-/// Number of rows that the buffered state of a final or single grouped
-/// aggregation copied out of the tables that its hash partitions share, to
-/// release those tables. Not reported if no row was copied.
-inline constexpr std::string_view kGroupbyStateCopiedOutRowsStat{
-    "groupbyStateCopiedOutRows"};
 
 /// Describes how rows are routed to targets. A hash of the keys puts every row
 /// in one of 'numBuckets' buckets, the way cudf::hash_partition() assigns rows
@@ -64,9 +59,6 @@ struct HashRouting {
   /// rows must all be in the buckets [bucketBounds.front(),
   /// bucketBounds.back()).
   std::vector<int32_t> bucketBounds;
-  /// Counts the tables made by routeChunkByHash() with this routing that are
-  /// mostly unused, see SharedTable. Null if nothing reads the count.
-  std::shared_ptr<size_t> numMostlyUnusedTables;
 
   /// Returns the number of routing targets.
   int32_t numTargets() const {
@@ -86,99 +78,31 @@ struct HashRouting {
         cuda::stream_ref stream,
         rmm::device_async_resource_ref mr);
 
-/// A table that chunks hold slices of, the way routing gives every target a
-/// slice of one reordered table. The table lives until its last slice is
-/// released, so one small slice can keep all of it allocated. The table knows
-/// how many of its rows are in slices that are still held, which tells when
-/// copying those slices out would free most of it.
-class SharedTable {
- public:
-  /// 'numMostlyUnused', if not null, counts the tables that are mostly unused.
-  SharedTable(
-      std::unique_ptr<cudf::table> table,
-      std::shared_ptr<size_t> numMostlyUnused);
-
-  /// Returns a holder of 'numRows' rows of 'table', for a chunk that views
-  /// them. The rows are in use until the holder and its copies are gone.
-  [[nodiscard]] static std::shared_ptr<SharedTable> holdRows(
-      const std::shared_ptr<SharedTable>& table,
-      size_t numRows);
-
-  /// Returns the whole table, including the rows that are no longer in use.
-  const cudf::table& table() const {
-    return *table_;
-  }
-
-  /// True if rows are in use, and they are less than half of the table's rows.
-  /// Copying the slices that are held then frees more rows than it copies.
-  bool mostlyUnused() const;
-
- private:
-  // Sets the number of rows in use and updates the count of mostly unused
-  // tables.
-  void setNumRowsInUse(size_t numRowsInUse);
-
-  const std::unique_ptr<cudf::table> table_;
-  const std::shared_ptr<size_t> numMostlyUnused_;
-  size_t numRowsInUse_{0};
-};
-
-/// Rows on their way into a leaf: a view of the rows, and what keeps the
-/// viewed buffers alive. A chunk with rows is one of three kinds:
-/// - an owned chunk, whose view is all of the vector in 'owner',
-/// - a borrowed chunk, whose view reads from the vector in 'owner' and is not
-///   all of it,
-/// - a slice of a table that 'tableOwner' holds and that other chunks may
-///   share.
+/// Rows on their way into a buffered state: a view of the rows, and what keeps
+/// the viewed buffers alive. A chunk with rows is one of three kinds, and has
+/// the member of its kind set:
+/// - an owned chunk, whose view is all of 'vector',
+/// - a borrowed chunk, whose view reads columns of 'borrowedFrom',
+/// - a slice of 'table', which other chunks may be slices of as well.
 struct InputChunk {
-  /// Makes a chunk without rows.
-  InputChunk() : stream(cudaStream_t{cudaStreamDefault}) {}
-
-  /// Makes a chunk of 'view'. See the members of the same names.
-  InputChunk(
-      memory::MemoryPool* pool,
-      TypePtr type,
-      cudf::table_view view,
-      cuda::stream_ref stream,
-      CudfVectorPtr owner,
-      std::shared_ptr<SharedTable> tableOwner = nullptr,
-      uint64_t flatSize = 0)
-      : pool(pool),
-        type(std::move(type)),
-        view(view),
-        stream(stream),
-        owner(std::move(owner)),
-        tableOwner(std::move(tableOwner)),
-        flatSize(flatSize) {}
-
-  /// Pool of the vectors that are made of the rows of this chunk.
-  memory::MemoryPool* pool{nullptr};
-  /// Velox type of the rows in 'view'. Null where no vector is made of the
-  /// chunk.
-  TypePtr type;
   /// The rows of the chunk.
   cudf::table_view view;
   /// Stream that work on the rows is ordered on. Work on another stream that
   /// reads the rows must wait for this one.
-  cuda::stream_ref stream;
-  /// The vector that 'view' reads from, for an owned or a borrowed chunk. The
-  /// chunk keeps it alive. Null for a slice of a table.
-  CudfVectorPtr owner;
-  /// Holds the table that 'view' is a slice of, and counts the rows of the
-  /// slice as in use. Null for an owned or a borrowed chunk.
-  std::shared_ptr<SharedTable> tableOwner;
-  /// Approximate size of the rows in bytes. Set by whoever makes the chunk,
-  /// and zero where nothing uses it.
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  /// Approximate size of the rows in bytes.
   uint64_t flatSize{0};
+  /// The vector that holds exactly the rows of an owned chunk.
+  CudfVectorPtr vector;
+  /// The vector that the view of a borrowed chunk reads from.
+  CudfVectorPtr borrowedFrom;
+  /// The table that the chunk is a slice of. The table lives until its last
+  /// slice is gone, so a state that keeps the rows of a slice copies them.
+  std::shared_ptr<const cudf::table> table;
 
   /// Returns the number of rows.
   size_t size() const {
     return static_cast<size_t>(view.num_rows());
-  }
-
-  /// True if the chunk is a slice of a shared table that is mostly unused.
-  bool onMostlyUnusedTable() const {
-    return tableOwner != nullptr && tableOwner->mostlyUnused();
   }
 
   /// True if the chunk has no rows.
@@ -187,193 +111,145 @@ struct InputChunk {
   }
 };
 
+/// Returns a chunk of all rows of 'vector', which the chunk owns.
+[[nodiscard]] InputChunk makeOwnedChunk(CudfVectorPtr vector);
+
+/// Returns a chunk of 'view', whose columns are read from 'owner' on 'stream'.
+/// The chunk keeps 'owner' alive and has its flat size.
+[[nodiscard]] InputChunk makeBorrowedChunk(
+    CudfVectorPtr owner,
+    cudf::table_view view,
+    cuda::stream_ref stream);
+
+/// Returns a chunk of all rows of 'table', which were produced on 'stream'.
+[[nodiscard]] InputChunk makeTableChunk(
+    std::unique_ptr<cudf::table> table,
+    cuda::stream_ref stream);
+
+/// Returns the rows of 'chunk' as a vector of their own: the vector of an
+/// owned chunk, or a copy of the rows of any other chunk, made in 'pool' with
+/// 'type'. Returns null for a chunk without rows. The copy is made on the
+/// stream of the chunk, and the vector that a borrowed chunk reads is let go
+/// when this returns, so the stream of a borrowed chunk must be the stream of
+/// that vector.
+[[nodiscard]] CudfVectorPtr
+releaseChunk(InputChunk chunk, memory::MemoryPool* pool, const TypePtr& type);
+
 /// Splits 'input' into one chunk per routing target. The chunks are slices of
-/// one table allocated from 'mr', which they share, and each chunk's flat size
-/// is its share of that table by rows. A target that gets no rows gets an empty
-/// chunk.
+/// one table allocated from 'mr', and each chunk's flat size is its share of
+/// that table by rows. A target that gets no rows gets an empty chunk.
 [[nodiscard]] std::vector<InputChunk> routeChunkByHash(
     const InputChunk& input,
     const HashRouting& routing,
     rmm::device_async_resource_ref mr);
 
-/// Returns a chunk of all rows of 'table', which the chunk keeps alive.
-[[nodiscard]] InputChunk makeOwnedChunk(
-    CudfVectorPtr table,
-    const TypePtr& type);
-
-/// Returns a chunk of 'view', which selects columns of 'owner'. The chunk keeps
-/// 'owner' alive.
-[[nodiscard]] InputChunk makeBorrowedChunk(
-    CudfVectorPtr owner,
-    const TypePtr& type,
-    cudf::table_view view);
-
-/// Returns the rows of 'chunk' as a vector of their own: the table that the
-/// chunk owns, or a copy of its rows when it is a slice of a table that it
-/// shares with other chunks. The chunk must not be a borrowed one.
-[[nodiscard]] CudfVectorPtr releaseChunk(InputChunk chunk);
-
-/// Returns one chunk that owns a copy of the rows of 'chunks' and has their
-/// flat size. Releases the chunks, and with them their hold on the tables that
-/// they are slices of. The chunks must have the same type.
-[[nodiscard]] InputChunk copyChunks(std::vector<InputChunk> chunks);
-
-/// Serve as the opaque base type for strategy-owned leaf state.
+/// Holds the buffered rows of one hash partition, or of the single partition
+/// of a FlushableBufferedState. Every operator that buffers state defines its
+/// own. A state that merges its rows holds one row per key, and one that only
+/// buffers them may hold a key more than once.
 class BufferedState {
  public:
   virtual ~BufferedState() = default;
+
+  /// Adds the rows of 'input', which is not empty. A state that keeps the
+  /// rows of a slice of a table copies them.
+  virtual void add(InputChunk input) = 0;
+
+  /// Returns the number of rows that count against the row limit. Adding a
+  /// chunk raises it by the rows of the chunk at most.
+  virtual size_t numRows() const = 0;
+
+  /// Returns the approximate size of the state in bytes.
+  virtual uint64_t flatSize() const = 0;
+
+  /// Returns a cheap upper bound on flatSize() after 'input' is added.
+  virtual uint64_t flatSizeWith(const InputChunk& input) const {
+    return flatSize() + input.flatSize;
+  }
+
+  /// Merges the rows that the state only buffers and returns true if that
+  /// changed the state. A state that would pass a limit is asked to do this
+  /// before it is split.
+  virtual bool compact() {
+    return false;
+  }
+
+  /// Returns the rows of the state as one chunk, which is then divided among
+  /// the states that replace this one. Returns an empty chunk if the state
+  /// has no rows. The state is not used afterwards.
+  virtual InputChunk takeRows() = 0;
+
+  /// Returns the output of the state, or null if it has none. The state is
+  /// not used afterwards.
+  virtual CudfVectorPtr finalize() = 0;
 };
 
-/// Defines the state that a leaf of PartitionedBufferedState or
-/// FlushableBufferedState holds, and the operations on it. Every operator
-/// that uses one of them supplies its own implementation.
-class BufferedStateOps {
+/// Creates the buffered states of one operator.
+class BufferedStateFactory {
  public:
-  virtual ~BufferedStateOps() = default;
+  virtual ~BufferedStateFactory() = default;
 
-  /// Convert one raw input batch into a prepared chunk that PBS can route.
-  virtual InputChunk prepareInput(CudfVectorPtr rawInput) = 0;
-
-  /// Return a cheap, conservative upper bound on the row count after adding
-  /// `input` to `leaf`.
-  virtual size_t estimatedMergedRowUpperBound(
-      const BufferedState& leaf,
-      const InputChunk& input) const = 0;
-
-  /// Return a cheap, conservative upper bound on leafFlatSize() after adding
-  /// `input` to `leaf`. Only called when PBS has a byte limit.
-  virtual uint64_t estimatedMergedBytesUpperBound(
-      const BufferedState& leaf,
-      const InputChunk& input) const = 0;
-
-  /// The most rows and bytes that a leaf can have.
-  struct LeafSizeBound {
+  /// The most rows and bytes that a state can have.
+  struct SizeBound {
+    /// Bounds BufferedState::numRows().
     size_t rows{0};
+    /// Bounds BufferedState::flatSize().
     uint64_t bytes{0};
   };
 
-  /// Return a cheap, conservative upper bound on the size of the leaf that
-  /// createLeaf() makes of `input`. This is for a strategy whose new leaf
-  /// takes memory for every input row before it knows how many of them share
-  /// a key. PBS divides an input whose bound is over a limit among parts of
-  /// the bucket range first, so that no leaf is created over a limit and then
-  /// split. A strategy that returns nothing gets its first chunk in one leaf,
-  /// which PBS checks against the limits afterwards. That suits a leaf that
-  /// merges its first chunk, or only buffers it.
-  virtual std::optional<LeafSizeBound> newLeafSizeUpperBound(
+  /// Returns a cheap upper bound on the size of the state that create() makes
+  /// of 'input', for a state that takes memory for every input row before it
+  /// knows how many of them share a key. An input whose bound is over a limit
+  /// is divided before a state is created for it. A factory that returns
+  /// nothing gets its first chunk in one state, which is checked against the
+  /// limits afterwards. That suits a state that merges its first chunk, or
+  /// only buffers it.
+  virtual std::optional<SizeBound> newStateSizeUpperBound(
       const InputChunk& /*input*/) const {
     return std::nullopt;
   }
 
-  /// Create a new leaf from the first chunk routed to it.
-  virtual std::unique_ptr<BufferedState> createLeaf(InputChunk input) = 0;
+  /// Creates a state from the first chunk of input for it, which is not
+  /// empty. Returns null if the chunk leaves nothing to buffer.
+  virtual std::unique_ptr<BufferedState> create(InputChunk input) = 0;
 
-  /// Absorb one prepared chunk into an existing leaf.
-  virtual void addInputToLeaf(BufferedState& leaf, InputChunk input) = 0;
-
-  /// Merge the rows that `leaf` only buffers, for a strategy that takes input
-  /// into a leaf without merging it. Return true if that changed the leaf. PBS
-  /// calls this for a leaf that would pass a limit, and splits the leaf only if
-  /// merging does not make enough room.
-  virtual bool compactLeaf(BufferedState& /*leaf*/) {
-    return false;
-  }
-
-  /// Replace the chunks of `leaf` that are slices of a mostly unused table
-  /// (InputChunk::onMostlyUnusedTable()) by copies, so that the table is
-  /// released, and return the number of rows copied. The leaf's row count
-  /// stays as it is. PBS calls this for every leaf after an input that left
-  /// such a table. A strategy whose leaves keep no chunks has nothing to do.
-  virtual size_t releaseMostlyUnusedTables(BufferedState& /*leaf*/) {
-    return 0;
-  }
-
-  /// Report the logical row count PBS should track for this leaf.
-  virtual size_t leafRowCount(const BufferedState& leaf) const = 0;
-
-  /// Report the approximate flat size of this leaf state in bytes.
-  // TODO: Move this to BufferedState.
-  virtual uint64_t leafFlatSize(const BufferedState& leaf) const = 0;
-
-  /// Split one prepared chunk into one chunk per routing target. The input
-  /// remains valid.
-  virtual std::vector<InputChunk> routeInput(
-      const InputChunk& input,
-      const HashRouting& routing) = 0;
-
-  /// Split one leaf into one child state per routing target. The leaf is
-  /// consumed, so that its memory can be released as soon as its rows have been
-  /// moved.
-  virtual std::vector<std::unique_ptr<BufferedState>> repartitionLeaf(
-      std::unique_ptr<BufferedState> leaf,
-      const HashRouting& routing) = 0;
-
-  /// Finalize one leaf and return one output batch.
-  virtual CudfVectorPtr finalizeLeaf(std::unique_ptr<BufferedState> leaf) = 0;
-
-  /// Return partition-key indices in the prepared input schema.
-  virtual const std::vector<cudf::size_type>& keyIndices() const = 0;
+  /// Creates a state from a part of the rows that BufferedState::takeRows()
+  /// returned, which is not empty. The part is a slice of a table.
+  virtual std::unique_ptr<BufferedState> restore(InputChunk rows) = 0;
 };
 
-/// Owns hash-partitioned leaves for operators that must buffer grouped state
-/// until all input is received.
-///
-/// PBS only manages the leaves and their row limits. It does not know the
-/// concrete type of state stored in a leaf. The caller supplies a
-/// `BufferedStateOps` implementation that defines:
-/// - how raw input becomes an `InputChunk`,
-/// - what concrete `BufferedState` subclass each leaf holds,
-/// - how a chunk is added to a leaf,
-/// - how a leaf reports its logical row count,
-/// - how prepared input is routed to the leaves,
-/// - how an overflowing leaf is repartitioned into child leaves,
-/// - and how one leaf is finalized into one output batch.
-///
-/// Use PBS when all rows for the same grouping key must reach the same leaf,
-/// but one in-memory leaf may grow past a safe row limit.
+/// Keeps the buffered state of an operator that must hold all of its input
+/// before it produces output, in hash partitions that each stay within a row
+/// limit and a byte limit. All rows of one grouping key are in the same
+/// partition. The partitions are called leaves here.
 ///
 /// A hash of the grouping keys puts every row in one of a fixed number of
 /// buckets. A leaf holds a contiguous range of buckets, and the leaves together
-/// cover all of them. PBS starts with one leaf that holds every bucket and
-/// needs no routing. A leaf that overflows is replaced by leaves for parts of
-/// its bucket range; no other leaf is touched. Since a row's bucket never
-/// changes, an incoming batch is hash partitioned once, straight to its leaves,
-/// however often they have been split.
+/// cover all of them. The state starts with one leaf that holds every bucket
+/// and needs no routing. A leaf that would pass a limit is replaced by leaves
+/// for parts of its bucket range; no other leaf is touched. Since a row's
+/// bucket never changes, an incoming batch is hash partitioned once, straight
+/// to its leaves, however often they have been split.
 ///
-/// A leaf is split when it would pass the row limit or the byte limit. The
-/// bucket count bounds the number of leaves, and a leaf that holds a single
+/// The bucket count bounds the number of leaves, and a leaf that holds a single
 /// bucket cannot be split. Such a leaf keeps growing past both limits, up to
 /// the hard row limit. The byte limit is a target only: sizes are estimates,
 /// and passing it never fails.
 ///
-/// A strategy may bound the size of a new leaf by its input. The first input of
-/// an empty leaf that is over a limit by that bound is then divided among parts
-/// of the leaf's bucket range, and no leaf is created for the whole of it. If
-/// all of the input stays in one part, its rows mostly share their keys, and
-/// the leaf takes them whole and keeps its bucket range.
+/// The first input of an empty leaf whose BufferedStateFactory bounds it over a
+/// limit is divided among parts of the leaf's bucket range, and no state is
+/// created for the whole of it. If all of the input stays in one part, its rows
+/// mostly share their keys, and the leaf takes them whole and keeps its bucket
+/// range.
 ///
-/// A strategy may take input into a leaf without merging it. Before such a leaf
-/// is split it is asked to merge what it buffers. It is kept if the input then
-/// fits in half of each limit, so that the cost of merging is spread over at
-/// least that much input, and split otherwise.
+/// A leaf that would pass a limit is asked to merge what it only buffers
+/// before it is split. It is kept if the input then fits in half of each
+/// limit, so that the cost of merging is spread over at least that much input,
+/// and split otherwise.
 ///
-/// Routing gives the leaves slices of one table, which lives until every leaf
-/// has merged or copied its slice. A leaf that only buffers a small slice would
-/// keep the whole table of every batch allocated. After each input, the slices
-/// that are left on a table of which less than half is still in use are copied
-/// out, which releases the table. A table that is mostly in use stays shared,
-/// since copying its slices would cost more than it frees.
-///
-/// Typical usage:
-/// 1. Define a `BufferedStateOps` implementation for the operator.
-/// 2. Store any operator-specific state inside a `BufferedState` subclass.
-/// 3. Construct PBS with that strategy and a max leaf row count.
-/// 4. Call `addInput()` for each incoming `CudfVector`.
-/// 5. At the end, call `drainNextOutput()` until it returns `nullptr`.
-///
-/// `InputChunk` may hold either a borrowed `cudf::table_view` or a materialized
-/// table through its owning `CudfVectorPtr`. This allows callers such as final
-/// groupby to avoid eager materialization when a permuted view is sufficient.
+/// Routing gives the leaves slices of one table. A state copies the rows that
+/// it keeps of a slice, so the table of a batch is released before addInput()
+/// returns.
 class PartitionedBufferedState {
  public:
   /// Seed of the routing hash. Differs from the seeds of the exchanges that may
@@ -411,16 +287,30 @@ class PartitionedBufferedState {
     uint32_t hashSeed{kDefaultHashSeed};
   };
 
-  /// Starts with one leaf that holds every bucket. 'ops' must not be null.
+  /// Splits a chunk into one chunk per target of a routing, the way
+  /// routeChunkByHash() does.
+  using Router = std::function<
+      std::vector<InputChunk>(const InputChunk&, const HashRouting&)>;
+
+  /// Returns the router of the operators: routeChunkByHash() into temporary
+  /// memory, since a routed table does not outlive addInput().
+  static Router hashRouter();
+
+  /// Starts with one leaf that holds every bucket. 'factory' creates the
+  /// states of the leaves and must outlive this object. 'keyIndices' are the
+  /// grouping key columns of the chunks passed to addInput(), and 'router'
+  /// routes those chunks by them.
   PartitionedBufferedState(
-      std::unique_ptr<BufferedStateOps> ops,
+      BufferedStateFactory* factory,
+      std::vector<cudf::size_type> keyIndices,
+      Router router,
       const Options& options);
 
-  /// Prepares 'rawInput' and routes its rows to their leaves. A leaf that
-  /// the rows take past a limit is split as the class comment describes.
-  /// Ignores an input that is null or has no rows. Throws a user error if a
-  /// leaf that holds a single bucket would pass Options::hardMaxRowsPerLeaf.
-  void addInput(CudfVectorPtr rawInput);
+  /// Routes the rows of 'input' to their leaves. A leaf that the rows take
+  /// past a limit is split as the class comment describes. Ignores an input
+  /// without rows. Throws a user error if a leaf that holds a single bucket
+  /// would pass Options::hardMaxRowsPerLeaf.
+  void addInput(InputChunk input);
 
   /// Finalizes leaves in bucket order until one gives an output, and returns
   /// that output. Returns null when no leaf is left.
@@ -434,141 +324,113 @@ class PartitionedBufferedState {
     return leaves_.size();
   }
 
-  /// Number of rows that were copied out of mostly unused tables.
-  size_t numCopiedOutRows() const {
-    return numCopiedOutRows_;
-  }
-
  private:
-  struct Leaf {
-    // The leaf holds the rows of the buckets [bucketBegin, bucketEnd).
-    int32_t bucketBegin{0};
-    int32_t bucketEnd{0};
-    // The row count that the strategy last reported for 'state'.
-    size_t rows{0};
-    // Null if the leaf is empty.
-    std::unique_ptr<BufferedState> state;
-  };
-
-  // Adds 'bufferedInput' to the leaf. With 'divideFirst', the first input of
-  // an empty leaf is divided among parts of its bucket range when the leaf it
-  // makes could be past a limit.
-  void
-  insert(size_t leafIndex, InputChunk bufferedInput, bool divideFirst = true);
+  // Adds 'input' to the leaf. With 'divideFirst', the first input of an empty
+  // leaf is divided among parts of its bucket range when the state it makes
+  // could be past a limit.
+  void insert(size_t leafIndex, InputChunk input, bool divideFirst);
 
   // Replaces the leaf by leaves for parts of its bucket range and gives each
-  // its share of the leaf's state and of 'bufferedInput'. The leaf may be
-  // empty if the strategy bounds the size of a new leaf.
-  void splitLeafAndAddInput(size_t leafIndex, InputChunk bufferedInput);
+  // its share of the leaf's rows and of 'input'. The leaf may be empty if the
+  // factory bounds the size of a new state, and 'input' may be empty
+  // otherwise.
+  void splitLeaf(size_t leafIndex, InputChunk input);
 
   // Has a leaf that is past a limit merge the rows that it only buffers, and
   // splits it if it is still past a limit.
-  void ensureLeafWithinLimit(size_t leafIndex);
+  void ensureLeafWithinLimits(size_t leafIndex);
 
-  bool hasByteLimit() const {
-    return options_.maxBytesPerLeaf != kNoByteLimit;
-  }
-
-  // True if the leaf would pass 1 / 'divisor' of the row limit or of the byte
-  // limit with 'input' added.
-  bool wouldPassLimits(
-      size_t leafIndex,
-      const InputChunk& input,
-      size_t divisor) const;
-
-  // True if the leaf is past the row limit or the byte limit.
-  bool pastLimits(size_t leafIndex) const;
-
-  // True if the strategy bounds the size of a new leaf, a leaf created from
+  // True if the factory bounds the size of a new state, a state created from
   // 'input' could be past the row limit or the byte limit, and the empty leaf
   // has more than one bucket to divide the input among.
-  bool newLeafCouldPassLimits(size_t leafIndex, const InputChunk& input) const;
+  bool newStateCouldPassLimits(size_t leafIndex, const InputChunk& input) const;
 
-  // Has the leaves copy out their slices of the tables that are mostly
-  // unused, if there are any.
-  void releaseMostlyUnusedTables();
+  // Routes 'input' with 'router_' and remembers the table that the returned
+  // chunks are slices of.
+  std::vector<InputChunk> route(
+      const InputChunk& input,
+      const HashRouting& routing);
 
-  // Rebuilds the bucket bounds of the leaves after a split.
-  void updateRouting();
-
-  std::unique_ptr<BufferedStateOps> ops_;
+  BufferedStateFactory* const factory_;
+  const Router router_;
   const Options options_;
-  // In bucket order.
-  std::vector<Leaf> leaves_;
+  // The states of the leaves in bucket order. Null for a leaf without rows.
+  // Leaf i holds the buckets
+  // [routing_.bucketBounds[i], routing_.bucketBounds[i + 1]).
+  std::vector<std::unique_ptr<BufferedState>> leaves_;
   // Routes an incoming batch to 'leaves_'.
   HashRouting routing_;
-  // True if a leaf was split after 'routing_' was last rebuilt.
-  bool routingStale_{false};
+  // The tables that the current addInput() call has routed chunks into. They
+  // must all be released when the call returns.
+  std::vector<std::weak_ptr<const cudf::table>> routedTables_;
   // Index of the first leaf that drainNextOutput() has yet to finalize.
   size_t nextLeafToDrain_{0};
-  size_t numCopiedOutRows_{0};
 };
 
-/// Owns one active leaf for operators that may flush early instead of
-/// repartitioning on overflow.
-///
-/// Use this manager for partial and intermediate aggregation steps. It reuses
-/// the same `BufferedStateOps` contract as PBS, but emits a leaf when it
-/// becomes full instead of splitting it into child partitions.
+/// Adds the number of leaves of 'state' to 'stats' as
+/// kGroupbyStatePartitionsStat.
+void recordStatePartitionsStat(
+    const PartitionedBufferedState& state,
+    exec::OperatorStats& stats);
+
+/// Keeps the buffered state of a partial or intermediate aggregation step in
+/// one BufferedState, and sends it downstream when it is full instead of
+/// splitting it.
 class FlushableBufferedState {
  public:
-  /// A leaf is flushed when it would hold more than 'flushRowLimit' rows, or
-  /// when its flat size is over 'flushByteLimit' bytes. 'ops' must not be
-  /// null.
+  /// The state is flushed when it would hold more than 'flushRowLimit' rows,
+  /// or when its flat size is over 'flushByteLimit' bytes. 'factory' creates
+  /// the state and must outlive this object.
   FlushableBufferedState(
-      std::unique_ptr<BufferedStateOps> ops,
+      BufferedStateFactory* factory,
       size_t flushRowLimit,
       uint64_t flushByteLimit);
 
-  /// A flushed leaf.
+  /// A flushed state.
   struct Output {
-    /// The rows of the leaf. Null if there is nothing to flush.
+    /// The rows of the state. Null if there is nothing to flush.
     CudfVectorPtr vector;
-    /// The number of input rows that the leaf was built from. A leaf that is
-    /// flushed to make room for an input does not include the rows of that
+    /// The number of input rows that the state was built from. A state that
+    /// is flushed to make room for an input does not include the rows of that
     /// input.
     int64_t numInputRows{0};
   };
 
-  /// Adds 'rawInput' to the active leaf. A leaf that could pass the row limit
-  /// with the input is flushed first, and the input starts a new leaf. A
-  /// leaf that is past the row limit with the input is flushed as well.
-  /// Flushed leaves wait for getOutput(). Ignores an input that is null or
-  /// has no rows.
-  void addInput(CudfVectorPtr rawInput);
+  /// Adds 'input' to the active state. 'numInputRows' is the number of rows of
+  /// the operator's input batch that 'input' was made of, and 'input' is empty
+  /// if the batch leaves nothing to buffer. A state that could pass the row
+  /// limit with the input is flushed first, and the input starts a new state.
+  /// A state that is past the row limit with the input is flushed as well.
+  /// Flushed states wait for getOutput().
+  void addInput(InputChunk input, int64_t numInputRows);
 
-  /// Returns the oldest flushed leaf. If none waits, flushes the active leaf
-  /// if it is over the byte limit or 'noMoreInput' is true, and returns it.
-  /// Returns an Output without a vector if there is nothing to flush, or if
-  /// the flushed leaf gives no output.
+  /// Returns the oldest flushed state. If none waits, flushes the active
+  /// state if it is over the byte limit or 'noMoreInput' is true, and returns
+  /// it. Returns an Output without a vector if there is nothing to flush, or
+  /// if the flushed state gives no output.
   Output getOutput(bool noMoreInput);
 
-  /// True if there is no active leaf and no flushed leaf waits for
+  /// True if there is no active state and no flushed state waits for
   /// getOutput().
   bool empty() const;
 
  private:
-  // True if the active leaf is over the byte limit.
-  bool shouldFlushActiveLeaf() const;
-
-  // Returns the oldest flushed leaf, or an Output without a vector if none
+  // Returns the oldest flushed state, or an Output without a vector if none
   // waits.
   Output popPendingOutput();
 
-  // Finalizes the active leaf and queues its output, if it gives one.
-  void finalizeActiveLeaf();
+  // Finalizes the active state and queues its output, if it gives one.
+  void finalizeActiveState();
 
-  std::unique_ptr<BufferedStateOps> ops_;
+  BufferedStateFactory* const factory_;
   const size_t flushRowLimit_;
   const uint64_t flushByteLimit_;
-  // The row count that the strategy last reported for 'currentLeaf_'.
-  size_t currentLeafRows_{0};
-  // The number of input rows received since the last leaf that gave an output
-  // was finalized.
+  // The number of input rows received since the last state that gave an
+  // output was finalized.
   int64_t numInputRowsSinceFlush_{0};
-  // The active leaf. Null until the first input after a flush.
-  std::unique_ptr<BufferedState> currentLeaf_;
-  // The flushed leaves that getOutput() has yet to return.
+  // The active state. Null until the first input after a flush.
+  std::unique_ptr<BufferedState> activeState_;
+  // The flushed states that getOutput() has yet to return.
   std::deque<Output> pendingOutputs_;
 };
 

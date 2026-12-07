@@ -64,8 +64,7 @@ partitionByHashRouting(
   // target at a time could be gathered here.
   // TODO: Gather the rows of every target into a table of its own in one
   // pass, once libcudf can do that. The targets would then share no table,
-  // and PartitionedBufferedState would not have to copy slices out of a
-  // mostly unused table to release it.
+  // and a state would not have to copy the rows that it keeps of a slice.
   auto [partitioned, bucketOffsets] = cudf::hash_partition(
       input,
       routing.keyIndices,
@@ -101,211 +100,173 @@ std::vector<InputChunk> routeChunkByHash(
 
   auto [partitioned, offsets] =
       partitionByHashRouting(input.view, routing, input.stream, mr);
-  auto sharedTable = std::make_shared<SharedTable>(
-      std::move(partitioned), routing.numMostlyUnusedTables);
+  const std::shared_ptr<const cudf::table> table{std::move(partitioned)};
   // cudf::split() takes the offsets between the parts only.
   const std::vector<cudf::size_type> splits(
       offsets.begin() + 1, offsets.end() - 1);
-  auto views = cudf::split(sharedTable->table().view(), splits, input.stream);
+  auto views = cudf::split(table->view(), splits, input.stream);
   VELOX_CHECK_EQ(views.size(), chunks.size());
   const auto bytesPerRow =
-      static_cast<double>(sharedTable->table().alloc_size()) / input.size();
+      static_cast<double>(table->alloc_size()) / input.size();
   for (size_t i = 0; i < chunks.size(); ++i) {
     if (views[i].num_rows() > 0) {
-      chunks[i] = InputChunk{
-          input.pool,
-          input.type,
-          views[i],
-          input.stream,
-          nullptr,
-          SharedTable::holdRows(sharedTable, views[i].num_rows()),
-          static_cast<uint64_t>(bytesPerRow * views[i].num_rows())};
+      auto& chunk = chunks[i];
+      chunk.view = views[i];
+      chunk.stream = input.stream;
+      chunk.flatSize = static_cast<uint64_t>(bytesPerRow * views[i].num_rows());
+      chunk.table = table;
     }
   }
   return chunks;
 }
 
-SharedTable::SharedTable(
-    std::unique_ptr<cudf::table> table,
-    std::shared_ptr<size_t> numMostlyUnused)
-    : table_(std::move(table)), numMostlyUnused_(std::move(numMostlyUnused)) {
-  VELOX_CHECK_NOT_NULL(table_);
-}
-
-// static
-std::shared_ptr<SharedTable> SharedTable::holdRows(
-    const std::shared_ptr<SharedTable>& table,
-    size_t numRows) {
-  table->setNumRowsInUse(table->numRowsInUse_ + numRows);
-  // The holder keeps the table alive, and gives the rows back when its last
-  // copy is gone.
-  return std::shared_ptr<SharedTable>(
-      table.get(), [table, numRows](SharedTable* /*unused*/) {
-        table->setNumRowsInUse(table->numRowsInUse_ - numRows);
-      });
-}
-
-bool SharedTable::mostlyUnused() const {
-  return numRowsInUse_ > 0 &&
-      2 * numRowsInUse_ < static_cast<size_t>(table_->num_rows());
-}
-
-void SharedTable::setNumRowsInUse(size_t numRowsInUse) {
-  const bool wasMostlyUnused = mostlyUnused();
-  numRowsInUse_ = numRowsInUse;
-  if (numMostlyUnused_ == nullptr || mostlyUnused() == wasMostlyUnused) {
-    return;
-  }
-  if (wasMostlyUnused) {
-    --*numMostlyUnused_;
-  } else {
-    ++*numMostlyUnused_;
-  }
-}
-
-InputChunk makeOwnedChunk(CudfVectorPtr table, const TypePtr& type) {
-  const auto flatSize = table->estimateFlatSize();
-  return InputChunk{
-      table->pool(),
-      type,
-      table->getTableView(),
-      table->stream(),
-      std::move(table),
-      nullptr,
-      flatSize};
+InputChunk makeOwnedChunk(CudfVectorPtr vector) {
+  InputChunk chunk;
+  chunk.view = vector->getTableView();
+  chunk.stream = vector->stream();
+  chunk.flatSize = vector->estimateFlatSize();
+  chunk.vector = std::move(vector);
+  return chunk;
 }
 
 InputChunk makeBorrowedChunk(
     CudfVectorPtr owner,
-    const TypePtr& type,
-    cudf::table_view view) {
-  const auto flatSize = owner->estimateFlatSize();
-  return InputChunk{
-      owner->pool(),
-      type,
-      view,
-      owner->stream(),
-      std::move(owner),
-      nullptr,
-      flatSize};
+    cudf::table_view view,
+    cuda::stream_ref stream) {
+  InputChunk chunk;
+  chunk.view = view;
+  chunk.stream = stream;
+  chunk.flatSize = owner->estimateFlatSize();
+  chunk.borrowedFrom = std::move(owner);
+  return chunk;
 }
 
-CudfVectorPtr releaseChunk(InputChunk chunk) {
-  const auto numRows = chunk.size();
-  if (!chunk.owner) {
-    // Copy the slice out, so that the table it shares with other chunks can
-    // be released.
-    std::vector<InputChunk> slice;
-    slice.push_back(std::move(chunk));
-    chunk = copyChunks(std::move(slice));
-  }
-  VELOX_CHECK_EQ(chunk.owner->size(), numRows);
-  return std::move(chunk.owner);
+InputChunk makeTableChunk(
+    std::unique_ptr<cudf::table> table,
+    cuda::stream_ref stream) {
+  InputChunk chunk;
+  chunk.view = table->view();
+  chunk.stream = stream;
+  chunk.flatSize = table->alloc_size();
+  chunk.table = std::move(table);
+  return chunk;
 }
 
-InputChunk copyChunks(std::vector<InputChunk> chunks) {
-  VELOX_CHECK(!chunks.empty());
-  auto* pool = chunks.front().pool;
-  const auto type = chunks.front().type;
-  const auto stream = chunks.front().stream;
-
-  uint64_t flatSize{0};
-  std::unique_ptr<cudf::table> copy;
-  if (chunks.size() == 1) {
-    flatSize = chunks.front().flatSize;
-    copy = std::make_unique<cudf::table>(
-        chunks.front().view, stream, withTempMr(get_output_mr()));
-  } else {
-    std::vector<cudf::table_view> views;
-    std::vector<cuda::stream_ref> inputStreams;
-    views.reserve(chunks.size());
-    inputStreams.reserve(chunks.size());
-    for (const auto& chunk : chunks) {
-      flatSize += chunk.flatSize;
-      views.push_back(chunk.view);
-      inputStreams.push_back(chunk.stream);
-    }
-    // Makes the chunks' streams wait for the copy, so that releasing the
-    // chunks cannot race it.
-    copy = concatenateViews(views, inputStreams, stream, get_output_mr());
+CudfVectorPtr
+releaseChunk(InputChunk chunk, memory::MemoryPool* pool, const TypePtr& type) {
+  if (chunk.empty()) {
+    return nullptr;
   }
-  chunks.clear();
-
+  if (chunk.vector) {
+    return std::move(chunk.vector);
+  }
+  auto copy = std::make_unique<cudf::table>(
+      chunk.view, chunk.stream, withTempMr(get_output_mr()));
   const auto numRows = copy->num_rows();
-  auto vector = std::make_shared<CudfVector>(
-      pool, type, numRows, std::move(copy), stream);
-  const auto view = vector->getTableView();
-  return InputChunk{
-      pool, type, view, stream, std::move(vector), nullptr, flatSize};
+  return std::make_shared<CudfVector>(
+      pool, type, numRows, std::move(copy), chunk.stream);
 }
+
+namespace {
+
+bool hasByteLimit(const PartitionedBufferedState::Options& options) {
+  return options.maxBytesPerLeaf != PartitionedBufferedState::kNoByteLimit;
+}
+
+// True if 'state' would pass 1 / 'divisor' of the row limit or of the byte
+// limit with 'input' added.
+bool wouldPassLimits(
+    const PartitionedBufferedState::Options& options,
+    const BufferedState& state,
+    const InputChunk& input,
+    size_t divisor) {
+  if (state.numRows() + input.size() > options.maxRowsPerLeaf / divisor) {
+    return true;
+  }
+  return hasByteLimit(options) &&
+      state.flatSizeWith(input) > options.maxBytesPerLeaf / divisor;
+}
+
+// True if 'state' is past the row limit or the byte limit.
+bool pastLimits(
+    const PartitionedBufferedState::Options& options,
+    const BufferedState& state) {
+  return state.numRows() > options.maxRowsPerLeaf ||
+      (hasByteLimit(options) && state.flatSize() > options.maxBytesPerLeaf);
+}
+
+} // namespace
 
 // static
 uint32_t PartitionedBufferedState::hashSeedFor(std::string_view planNodeId) {
   return XXH32(planNodeId.data(), planNodeId.size(), kDefaultHashSeed);
 }
 
+// static
+PartitionedBufferedState::Router PartitionedBufferedState::hashRouter() {
+  return [](const InputChunk& input, const HashRouting& routing) {
+    return routeChunkByHash(input, routing, get_temp_mr());
+  };
+}
+
 PartitionedBufferedState::PartitionedBufferedState(
-    std::unique_ptr<BufferedStateOps> ops,
+    BufferedStateFactory* factory,
+    std::vector<cudf::size_type> keyIndices,
+    Router router,
     const Options& options)
-    : ops_(std::move(ops)), options_(options) {
-  VELOX_CHECK_NOT_NULL(ops_);
+    : factory_(factory), router_(std::move(router)), options_(options) {
+  VELOX_CHECK_NOT_NULL(factory_);
+  VELOX_CHECK_NOT_NULL(router_);
   VELOX_CHECK_GT(options_.maxRowsPerLeaf, 0);
   VELOX_CHECK_LE(options_.maxRowsPerLeaf, options_.hardMaxRowsPerLeaf);
   VELOX_CHECK_GT(options_.maxBytesPerLeaf, 0);
   VELOX_CHECK_GE(options_.numBuckets, 2);
-  // One leaf holds every bucket.
-  leaves_.emplace_back();
-  leaves_.back().bucketEnd = options_.numBuckets;
-  routing_.keyIndices = ops_->keyIndices();
+  routing_.keyIndices = std::move(keyIndices);
   routing_.seed = options_.hashSeed;
   routing_.numBuckets = options_.numBuckets;
-  routing_.numMostlyUnusedTables = std::make_shared<size_t>(0);
-  updateRouting();
+  // One leaf holds every bucket.
+  routing_.bucketBounds = {0, options_.numBuckets};
+  leaves_.emplace_back();
 }
 
-void PartitionedBufferedState::addInput(CudfVectorPtr rawInput) {
-  if (!rawInput || rawInput->size() == 0) {
-    return;
-  }
-
-  auto prepared = ops_->prepareInput(std::move(rawInput));
-  if (prepared.empty()) {
+void PartitionedBufferedState::addInput(InputChunk input) {
+  if (input.empty()) {
     return;
   }
   nextLeafToDrain_ = 0;
+  routedTables_.clear();
 
   if (leaves_.size() == 1) {
-    insert(0, std::move(prepared));
+    insert(0, std::move(input), true);
   } else {
-    if (routingStale_) {
-      updateRouting();
-    }
     // One hash partitioning pass takes the batch to its leaves, however often
     // they have been split.
-    auto chunks = ops_->routeInput(prepared, routing_);
-    VELOX_CHECK_EQ(chunks.size(), leaves_.size());
-    prepared = InputChunk{};
+    auto chunks = route(input, routing_);
+    input = InputChunk{};
     // A leaf that splits puts its children in its place, which moves the
     // leaves after it. Going backwards keeps the leaves that still wait for
     // their chunk where they were.
     for (auto i = chunks.size(); i-- > 0;) {
-      insert(i, std::move(chunks[i]));
+      insert(i, std::move(chunks[i]), true);
     }
   }
-  // Every chunk of this input is in a leaf now, so the rows that are still in
-  // use of a table are the ones that leaves hold.
-  releaseMostlyUnusedTables();
+
+  // The memory of a batch must not stay allocated for the one leaf that only
+  // buffers a few of its rows.
+  for (const auto& table : routedTables_) {
+    VELOX_CHECK(
+        table.expired(), "A buffered state kept a slice of a routed table");
+  }
+  routedTables_.clear();
 }
 
 CudfVectorPtr PartitionedBufferedState::drainNextOutput() {
-  for (; nextLeafToDrain_ < leaves_.size(); ++nextLeafToDrain_) {
-    auto& leaf = leaves_[nextLeafToDrain_];
-    if (!leaf.state) {
+  while (nextLeafToDrain_ < leaves_.size()) {
+    auto state = std::move(leaves_[nextLeafToDrain_++]);
+    if (!state) {
       continue;
     }
-    leaf.rows = 0;
-    if (auto output = ops_->finalizeLeaf(std::move(leaf.state))) {
-      ++nextLeafToDrain_;
+    if (auto output = state->finalize()) {
       return output;
     }
   }
@@ -313,76 +274,65 @@ CudfVectorPtr PartitionedBufferedState::drainNextOutput() {
 }
 
 bool PartitionedBufferedState::empty() const {
-  return std::none_of(leaves_.begin(), leaves_.end(), [](const Leaf& leaf) {
-    return leaf.state != nullptr;
+  return std::none_of(leaves_.begin(), leaves_.end(), [](const auto& state) {
+    return state != nullptr;
   });
 }
 
 void PartitionedBufferedState::insert(
     size_t leafIndex,
-    InputChunk bufferedInput,
+    InputChunk input,
     bool divideFirst) {
-  if (bufferedInput.empty()) {
+  if (input.empty()) {
     return;
   }
 
-  // If the leaf is empty, initialize it with the input, unless the leaf that
+  // If the leaf is empty, initialize it with the input, unless the state that
   // makes could be past a limit. Then divide the input first.
-  if (!leaves_[leafIndex].state) {
-    if (divideFirst && newLeafCouldPassLimits(leafIndex, bufferedInput)) {
-      splitLeafAndAddInput(leafIndex, std::move(bufferedInput));
+  if (!leaves_[leafIndex]) {
+    if (divideFirst && newStateCouldPassLimits(leafIndex, input)) {
+      splitLeaf(leafIndex, std::move(input));
       return;
     }
-    auto state = ops_->createLeaf(std::move(bufferedInput));
-    if (state) {
-      auto& leaf = leaves_[leafIndex];
-      leaf.rows = ops_->leafRowCount(*state);
-      leaf.state = std::move(state);
-      ensureLeafWithinLimit(leafIndex);
-    }
+    leaves_[leafIndex] = factory_->create(std::move(input));
+    ensureLeafWithinLimits(leafIndex);
     return;
   }
 
   // If the leaf is not empty, check if the input can be added to it. If not,
   // split the leaf and the input together.
-  if (wouldPassLimits(leafIndex, bufferedInput, 1)) {
+  auto& state = *leaves_[leafIndex];
+  if (wouldPassLimits(options_, state, input, 1)) {
     // Merging the rows that the leaf only buffers may make room for the
     // input. The leaf is kept only if the input then fits in half of each
     // limit, so that the cost of merging is spread over at least that much
     // input.
-    auto& leaf = leaves_[leafIndex];
-    const bool compacted = ops_->compactLeaf(*leaf.state);
-    if (compacted) {
-      leaf.rows = ops_->leafRowCount(*leaf.state);
-    }
-    if (!compacted || wouldPassLimits(leafIndex, bufferedInput, 2)) {
-      splitLeafAndAddInput(leafIndex, std::move(bufferedInput));
+    if (!state.compact() || wouldPassLimits(options_, state, input, 2)) {
+      splitLeaf(leafIndex, std::move(input));
       return;
     }
   }
 
-  auto& leaf = leaves_[leafIndex];
-  ops_->addInputToLeaf(*leaf.state, std::move(bufferedInput));
-  leaf.rows = ops_->leafRowCount(*leaf.state);
-  ensureLeafWithinLimit(leafIndex);
+  state.add(std::move(input));
+  ensureLeafWithinLimits(leafIndex);
 }
 
-void PartitionedBufferedState::splitLeafAndAddInput(
-    size_t leafIndex,
-    InputChunk bufferedInput) {
-  const bool hasState = leaves_[leafIndex].state != nullptr;
+void PartitionedBufferedState::splitLeaf(size_t leafIndex, InputChunk input) {
+  const bool hasState = leaves_[leafIndex] != nullptr;
   // An empty leaf is only divided together with its first input.
-  VELOX_CHECK(hasState || !bufferedInput.empty());
+  if (!hasState) {
+    VELOX_CHECK(!input.empty());
+  }
 
-  const auto bucketBegin = leaves_[leafIndex].bucketBegin;
-  const auto bucketEnd = leaves_[leafIndex].bucketEnd;
+  const auto bucketBegin = routing_.bucketBounds[leafIndex];
+  const auto bucketEnd = routing_.bucketBounds[leafIndex + 1];
   const auto numLeafBuckets = static_cast<size_t>(bucketEnd - bucketBegin);
-  const auto totalRows = leaves_[leafIndex].rows + bufferedInput.size();
+  const auto totalRows =
+      (hasState ? leaves_[leafIndex]->numRows() : 0) + input.size();
 
   if (numLeafBuckets == 1) {
     // A single bucket cannot be divided, so the leaf takes the input for as
     // long as that keeps it within the hard limit.
-    auto& leaf = leaves_[leafIndex];
     VELOX_CHECK(hasState);
     // How many keys land in one bucket depends on the data, so going past the
     // limit is not an internal error.
@@ -393,9 +343,8 @@ void PartitionedBufferedState::splitLeafAndAddInput(
         "one hash bucket and the rows being added exceed the row limit of a "
         "partition. Number of hash buckets: {}",
         routing_.numBuckets);
-    if (!bufferedInput.empty()) {
-      ops_->addInputToLeaf(*leaf.state, std::move(bufferedInput));
-      leaf.rows = ops_->leafRowCount(*leaf.state);
+    if (!input.empty()) {
+      leaves_[leafIndex]->add(std::move(input));
     }
     return;
   }
@@ -404,16 +353,10 @@ void PartitionedBufferedState::splitLeafAndAddInput(
   // the limits if its rows are spread evenly over them.
   auto requiredChildren =
       (totalRows + options_.maxRowsPerLeaf - 1) / options_.maxRowsPerLeaf;
-  if (hasByteLimit()) {
-    uint64_t totalBytes;
-    if (!hasState) {
-      totalBytes = ops_->newLeafSizeUpperBound(bufferedInput)->bytes;
-    } else if (bufferedInput.empty()) {
-      totalBytes = ops_->leafFlatSize(*leaves_[leafIndex].state);
-    } else {
-      totalBytes = ops_->estimatedMergedBytesUpperBound(
-          *leaves_[leafIndex].state, bufferedInput);
-    }
+  if (hasByteLimit(options_)) {
+    const auto totalBytes = hasState
+        ? leaves_[leafIndex]->flatSizeWith(input)
+        : factory_->newStateSizeUpperBound(input)->bytes;
     requiredChildren = std::max<size_t>(
         requiredChildren,
         totalBytes / options_.maxBytesPerLeaf +
@@ -422,11 +365,8 @@ void PartitionedBufferedState::splitLeafAndAddInput(
   const auto numChildren =
       std::max<size_t>(2, std::min(requiredChildren, numLeafBuckets));
 
-  HashRouting split;
-  split.keyIndices = routing_.keyIndices;
-  split.seed = routing_.seed;
-  split.numBuckets = routing_.numBuckets;
-  split.numMostlyUnusedTables = routing_.numMostlyUnusedTables;
+  auto split = routing_;
+  split.bucketBounds.clear();
   split.bucketBounds.reserve(numChildren + 1);
   for (size_t child = 0; child <= numChildren; ++child) {
     split.bucketBounds.push_back(
@@ -434,48 +374,46 @@ void PartitionedBufferedState::splitLeafAndAddInput(
         static_cast<int32_t>(numLeafBuckets * child / numChildren));
   }
 
-  auto storedPartitions = hasState
-      ? ops_->repartitionLeaf(std::move(leaves_[leafIndex].state), split)
-      : std::vector<std::unique_ptr<BufferedState>>(numChildren);
-  auto incomingPartitions = bufferedInput.empty()
-      ? std::vector<InputChunk>(numChildren)
-      : ops_->routeInput(bufferedInput, split);
-  VELOX_CHECK_EQ(storedPartitions.size(), numChildren);
-  VELOX_CHECK_EQ(incomingPartitions.size(), numChildren);
+  std::vector<std::unique_ptr<BufferedState>> children(numChildren);
+  if (hasState) {
+    auto rows = leaves_[leafIndex]->takeRows();
+    leaves_[leafIndex].reset();
+    auto parts = route(rows, split);
+    // The parts are a copy of the rows.
+    rows = InputChunk{};
+    for (size_t child = 0; child < numChildren; ++child) {
+      if (!parts[child].empty()) {
+        children[child] = factory_->restore(std::move(parts[child]));
+      }
+    }
+  }
+
+  auto incoming = route(input, split);
   // If the first input of an empty leaf stays together, dividing it again
   // would most likely keep it together down to a single bucket, as when its
   // rows share one key. The leaf keeps its bucket range and takes the input
   // whole. It is checked against the limits once it knows its keys.
   if (!hasState &&
       std::any_of(
-          incomingPartitions.begin(),
-          incomingPartitions.end(),
-          [&](const InputChunk& part) {
-            return part.size() == bufferedInput.size();
+          incoming.begin(), incoming.end(), [&](const InputChunk& part) {
+            return part.size() == input.size();
           })) {
-    incomingPartitions.clear();
-    insert(leafIndex, std::move(bufferedInput), false);
+    incoming.clear();
+    insert(leafIndex, std::move(input), false);
     return;
   }
-  bufferedInput = InputChunk{};
+  input = InputChunk{};
 
   // The children take the place of the leaf, in bucket order.
-  std::vector<Leaf> children(numChildren);
-  for (size_t child = 0; child < numChildren; ++child) {
-    auto& childLeaf = children[child];
-    childLeaf.bucketBegin = split.bucketBounds[child];
-    childLeaf.bucketEnd = split.bucketBounds[child + 1];
-    if (storedPartitions[child]) {
-      childLeaf.rows = ops_->leafRowCount(*storedPartitions[child]);
-      childLeaf.state = std::move(storedPartitions[child]);
-    }
-  }
   leaves_.erase(leaves_.begin() + leafIndex);
   leaves_.insert(
       leaves_.begin() + leafIndex,
       std::make_move_iterator(children.begin()),
       std::make_move_iterator(children.end()));
-  routingStale_ = true;
+  routing_.bucketBounds.insert(
+      routing_.bucketBounds.begin() + leafIndex + 1,
+      split.bucketBounds.begin() + 1,
+      split.bucketBounds.end() - 1);
 
   // A child that is still over the limit, as when all rows landed in it, is
   // split again. That moves the children after it, so go backwards.
@@ -484,135 +422,99 @@ void PartitionedBufferedState::splitLeafAndAddInput(
     // insert() splits the child again if it does not fit together with its
     // share of the input, so the child is only checked here when it gets no
     // input.
-    if (!incomingPartitions[child].empty()) {
-      insert(childIndex, std::move(incomingPartitions[child]));
+    if (!incoming[child].empty()) {
+      insert(childIndex, std::move(incoming[child]), true);
     } else {
-      ensureLeafWithinLimit(childIndex);
+      ensureLeafWithinLimits(childIndex);
     }
   }
 }
 
-void PartitionedBufferedState::ensureLeafWithinLimit(size_t leafIndex) {
-  auto& leaf = leaves_[leafIndex];
-  if (!leaf.state || !pastLimits(leafIndex)) {
+void PartitionedBufferedState::ensureLeafWithinLimits(size_t leafIndex) {
+  auto* state = leaves_[leafIndex].get();
+  if (state == nullptr || !pastLimits(options_, *state)) {
     return;
   }
-  if (ops_->compactLeaf(*leaf.state)) {
-    leaf.rows = ops_->leafRowCount(*leaf.state);
-    if (!pastLimits(leafIndex)) {
-      return;
-    }
+  if (state->compact() && !pastLimits(options_, *state)) {
+    return;
   }
-  splitLeafAndAddInput(leafIndex, InputChunk{});
+  splitLeaf(leafIndex, InputChunk{});
 }
 
-bool PartitionedBufferedState::wouldPassLimits(
-    size_t leafIndex,
-    const InputChunk& input,
-    size_t divisor) const {
-  const auto& state = *leaves_[leafIndex].state;
-  if (ops_->estimatedMergedRowUpperBound(state, input) >
-      options_.maxRowsPerLeaf / divisor) {
-    return true;
-  }
-  return hasByteLimit() &&
-      ops_->estimatedMergedBytesUpperBound(state, input) >
-      options_.maxBytesPerLeaf / divisor;
-}
-
-bool PartitionedBufferedState::pastLimits(size_t leafIndex) const {
-  const auto& leaf = leaves_[leafIndex];
-  return leaf.rows > options_.maxRowsPerLeaf ||
-      (hasByteLimit() &&
-       ops_->leafFlatSize(*leaf.state) > options_.maxBytesPerLeaf);
-}
-
-bool PartitionedBufferedState::newLeafCouldPassLimits(
+bool PartitionedBufferedState::newStateCouldPassLimits(
     size_t leafIndex,
     const InputChunk& input) const {
-  const auto& leaf = leaves_[leafIndex];
-  if (leaf.bucketEnd - leaf.bucketBegin == 1) {
+  if (routing_.bucketBounds[leafIndex + 1] - routing_.bucketBounds[leafIndex] ==
+      1) {
     return false;
   }
-  const auto bound = ops_->newLeafSizeUpperBound(input);
+  const auto bound = factory_->newStateSizeUpperBound(input);
   if (!bound.has_value()) {
     return false;
   }
   return bound->rows > options_.maxRowsPerLeaf ||
-      (hasByteLimit() && bound->bytes > options_.maxBytesPerLeaf);
+      (hasByteLimit(options_) && bound->bytes > options_.maxBytesPerLeaf);
 }
 
-void PartitionedBufferedState::releaseMostlyUnusedTables() {
-  if (*routing_.numMostlyUnusedTables == 0) {
-    return;
+std::vector<InputChunk> PartitionedBufferedState::route(
+    const InputChunk& input,
+    const HashRouting& routing) {
+  if (input.empty()) {
+    return std::vector<InputChunk>(routing.numTargets());
   }
-  for (auto& leaf : leaves_) {
-    if (leaf.state) {
-      numCopiedOutRows_ += ops_->releaseMostlyUnusedTables(*leaf.state);
+  auto chunks = router_(input, routing);
+  VELOX_CHECK_EQ(chunks.size(), routing.numTargets());
+  for (const auto& chunk : chunks) {
+    if (chunk.table) {
+      routedTables_.push_back(chunk.table);
+      break;
     }
   }
+  return chunks;
 }
 
-void PartitionedBufferedState::updateRouting() {
-  routing_.bucketBounds.clear();
-  routing_.bucketBounds.reserve(leaves_.size() + 1);
-  for (const auto& leaf : leaves_) {
-    VELOX_DCHECK(
-        routing_.bucketBounds.empty() ||
-        routing_.bucketBounds.back() == leaf.bucketBegin);
-    routing_.bucketBounds.push_back(leaf.bucketBegin);
-  }
-  routing_.bucketBounds.push_back(leaves_.back().bucketEnd);
-  routingStale_ = false;
+void recordStatePartitionsStat(
+    const PartitionedBufferedState& state,
+    exec::OperatorStats& stats) {
+  stats.addRuntimeStat(
+      kGroupbyStatePartitionsStat,
+      RuntimeCounter(static_cast<int64_t>(state.numLeaves())));
 }
 
 FlushableBufferedState::FlushableBufferedState(
-    std::unique_ptr<BufferedStateOps> ops,
+    BufferedStateFactory* factory,
     size_t flushRowLimit,
     uint64_t flushByteLimit)
-    : ops_(std::move(ops)),
+    : factory_(factory),
       flushRowLimit_(flushRowLimit),
       flushByteLimit_(flushByteLimit) {
-  VELOX_CHECK_NOT_NULL(ops_);
+  VELOX_CHECK_NOT_NULL(factory_);
   VELOX_CHECK_GT(flushRowLimit_, 0);
 }
 
-void FlushableBufferedState::addInput(CudfVectorPtr rawInput) {
-  if (!rawInput || rawInput->size() == 0) {
-    return;
-  }
-
-  const auto numInputRows = rawInput->size();
-  auto chunk = ops_->prepareInput(std::move(rawInput));
-  if (chunk.empty()) {
+void FlushableBufferedState::addInput(InputChunk input, int64_t numInputRows) {
+  if (input.empty()) {
     numInputRowsSinceFlush_ += numInputRows;
     return;
   }
 
-  if (currentLeaf_ &&
-      ops_->estimatedMergedRowUpperBound(*currentLeaf_, chunk) >
-          flushRowLimit_) {
-    // The leaf leaves without the rows of this input.
-    finalizeActiveLeaf();
+  if (activeState_ && activeState_->numRows() + input.size() > flushRowLimit_) {
+    // The state leaves without the rows of this input.
+    finalizeActiveState();
   }
   numInputRowsSinceFlush_ += numInputRows;
 
-  if (currentLeaf_) {
-    ops_->addInputToLeaf(*currentLeaf_, std::move(chunk));
+  if (activeState_) {
+    activeState_->add(std::move(input));
   } else {
-    currentLeaf_ = ops_->createLeaf(std::move(chunk));
-    if (!currentLeaf_) {
+    activeState_ = factory_->create(std::move(input));
+    if (!activeState_) {
       return;
     }
   }
-  currentLeafRows_ = ops_->leafRowCount(*currentLeaf_);
-  if (currentLeafRows_ > flushRowLimit_) {
-    finalizeActiveLeaf();
+  if (activeState_->numRows() > flushRowLimit_) {
+    finalizeActiveState();
   }
-}
-
-bool FlushableBufferedState::shouldFlushActiveLeaf() const {
-  return currentLeaf_ && ops_->leafFlatSize(*currentLeaf_) > flushByteLimit_;
 }
 
 FlushableBufferedState::Output FlushableBufferedState::getOutput(
@@ -621,13 +523,9 @@ FlushableBufferedState::Output FlushableBufferedState::getOutput(
     return output;
   }
 
-  if (shouldFlushActiveLeaf()) {
-    finalizeActiveLeaf();
-    return popPendingOutput();
-  }
-
-  if (noMoreInput && currentLeaf_) {
-    finalizeActiveLeaf();
+  if (activeState_ &&
+      (noMoreInput || activeState_->flatSize() > flushByteLimit_)) {
+    finalizeActiveState();
     return popPendingOutput();
   }
 
@@ -635,7 +533,7 @@ FlushableBufferedState::Output FlushableBufferedState::getOutput(
 }
 
 bool FlushableBufferedState::empty() const {
-  return !currentLeaf_ && pendingOutputs_.empty();
+  return !activeState_ && pendingOutputs_.empty();
 }
 
 FlushableBufferedState::Output FlushableBufferedState::popPendingOutput() {
@@ -648,14 +546,9 @@ FlushableBufferedState::Output FlushableBufferedState::popPendingOutput() {
   return output;
 }
 
-void FlushableBufferedState::finalizeActiveLeaf() {
-  if (!currentLeaf_) {
-    return;
-  }
-
-  currentLeafRows_ = 0;
-  auto output = ops_->finalizeLeaf(std::move(currentLeaf_));
-  if (output) {
+void FlushableBufferedState::finalizeActiveState() {
+  auto state = std::move(activeState_);
+  if (auto output = state->finalize()) {
     pendingOutputs_.push_back({std::move(output), numInputRowsSinceFlush_});
     numInputRowsSinceFlush_ = 0;
   }

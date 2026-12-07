@@ -28,6 +28,9 @@ class CudfDistinct : public CudfOperatorBase {
       exec::DriverCtx* driverCtx,
       std::shared_ptr<const core::AggregationNode> const& aggregationNode);
 
+  /// Defined in CudfDistinct.cpp, where the state factory is complete.
+  ~CudfDistinct() override;
+
   void initialize() override;
 
   bool needsInput() const override {
@@ -50,9 +53,9 @@ class CudfDistinct : public CudfOperatorBase {
   void doClose() override;
 
  private:
-  // Keeps the distinct keys seen so far in cuDF tables. Defined in
-  // CudfDistinct.cpp.
-  class DistinctBufferedStateOps;
+  // Creates the states that keep the distinct keys seen so far in cuDF
+  // tables. Defined in CudfDistinct.cpp.
+  class DistinctStateFactory;
 
   // Returns the distinct rows of 'tableView', which holds the key columns in
   // output order, or nullptr if there are none.
@@ -69,8 +72,14 @@ class CudfDistinct : public CudfOperatorBase {
   const int64_t maxPartialAggregationMemoryUsage_;
 
   bool finished_ = false;
-  bool statePartitionsRecorded_ = false;
+  // True once the number of partitions of the state was added to the stats,
+  // which happens when the state is first drained.
+  bool statePartitionsRecorded_{false};
 
+  // Prepares the input and creates the buffered states. Outlives
+  // 'flushableBufferedState_' and 'partitionedBufferedState_', which refer to
+  // it.
+  std::unique_ptr<DistinctStateFactory> distinctStates_;
   // The keys of a partial or intermediate step. They are sent downstream when
   // they reach the row limit or the memory limit for partial aggregation.
   std::unique_ptr<FlushableBufferedState> flushableBufferedState_;

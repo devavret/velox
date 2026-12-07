@@ -1315,14 +1315,14 @@ DEBUG_ONLY_TEST_F(
   size_t concatenations = 0;
   size_t replacements = 0;
   SCOPED_TESTVALUE_SET(
-      "facebook::velox::cudf_velox::CudfGroupby::GroupbyBufferedStateOps::mergeChunks::beforeConcatenate",
+      "facebook::velox::cudf_velox::CudfGroupby::GroupbyStateFactory::mergeChunks::beforeConcatenate",
       std::function<void(cudf_velox::CudfVectorPtr*)>([&](auto* result) {
         ASSERT_NE(*result, nullptr);
         previousResult = *result;
         ++concatenations;
       }));
   SCOPED_TESTVALUE_SET(
-      "facebook::velox::cudf_velox::CudfGroupby::GroupbyBufferedStateOps::mergeChunks::beforeAggregate",
+      "facebook::velox::cudf_velox::CudfGroupby::GroupbyStateFactory::mergeChunks::beforeAggregate",
       std::function<void(cudf_velox::CudfVectorPtr*)>([&](auto*) {
         EXPECT_TRUE(previousResult.expired())
             << "Old aggregation result must be released before allocating "
@@ -1740,7 +1740,8 @@ TEST_F(AggregationTest, partitionedBufferedStateByteLimit) {
 }
 
 // A partition that gets one group of a batch must not keep the table that the
-// batch was routed in allocated.
+// batch was routed in allocated. The state fails an input that leaves such a
+// table behind.
 TEST_F(AggregationTest, partitionedBufferedStateReleasesSkewedBatch) {
   constexpr int32_t kBatchRows = 1'200;
   setGroupbyMaxPartitionRows(1'000);
@@ -1793,12 +1794,6 @@ TEST_F(AggregationTest, partitionedBufferedStateReleasesSkewedBatch) {
       streamingGroupbyStatSum(
           task, aggregationId, cudf_velox::kGroupbyStatePartitionsStat),
       3);
-  // The group of the last partition is copied out of the table of the second
-  // batch. The table of the split is half in use and stays shared.
-  EXPECT_EQ(
-      streamingGroupbyStatSum(
-          task, aggregationId, cudf_velox::kGroupbyStateCopiedOutRowsStat),
-      1);
 }
 
 // Many more distinct keys than fit in one leaf of the buffered state, so the
@@ -1996,8 +1991,7 @@ TEST_F(AggregationTest, partitionedDistinctByteLimit) {
 }
 
 // A partition that gets one key of each batch must not keep the tables that
-// the batches were routed in allocated after the other partitions have merged
-// their keys.
+// the batches were routed in allocated.
 TEST_F(AggregationTest, partitionedDistinctReleasesSkewedBatches) {
   constexpr int32_t kBatchRows = 150;
   setGroupbyMaxPartitionRows(1'000);
@@ -2024,9 +2018,8 @@ TEST_F(AggregationTest, partitionedDistinctReleasesSkewedBatches) {
     }));
   }
   // Each batch has one new key for the last partition and 149 keys that the
-  // first partition has. The first partition merges its keys when the fifth
-  // of these batches arrives, which leaves the tables of the first four with
-  // one row in use each.
+  // first partition has. Both partitions only buffer these keys, and copy
+  // them out of the table that their batch was routed in.
   for (int32_t batch = 0; batch < 5; ++batch) {
     vectors.push_back(makeRowVector({
         makeFlatVector<int64_t>(
@@ -2056,12 +2049,6 @@ TEST_F(AggregationTest, partitionedDistinctReleasesSkewedBatches) {
       streamingGroupbyStatSum(
           task, aggregationId, cudf_velox::kGroupbyStatePartitionsStat),
       3);
-  // The four keys of the last partition are copied out of the tables of
-  // their batches.
-  EXPECT_EQ(
-      streamingGroupbyStatSum(
-          task, aggregationId, cudf_velox::kGroupbyStateCopiedOutRowsStat),
-      4);
 }
 
 TEST_F(AggregationTest, companionAggregatesStayOnNonStreamingPathWithRowCap) {
