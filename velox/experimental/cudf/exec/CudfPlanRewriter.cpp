@@ -600,6 +600,13 @@ class Rewriter {
 
     if (auto scan =
             std::dynamic_pointer_cast<const core::TableScanNode>(node)) {
+      if (!gpuEnabled()) {
+        // The connector reads cudf.enabled from the session properties of
+        // its catalog, not from the query config.
+        checkTableScanReadsOnCpu(
+            *scan, tableScanCannotReadReason(*scan, *queryCtx_));
+        return {node, Mode::kCpu};
+      }
       std::string reason;
       if (isGpuTableScan(*scan, *queryCtx_, &reason)) {
         return {node, Mode::kGpu};

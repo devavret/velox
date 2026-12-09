@@ -312,5 +312,44 @@ TEST_F(PlanRewriterHiveTest, catalogWithCudfDisabledScansOnCpu) {
       .assertResults("SELECT count(c0), min(c1), max(c1) FROM tmp");
 }
 
+// A query that turns cuDF off has to turn it off for each catalog it reads
+// too. The driver adapter raises the same error.
+TEST_F(PlanRewriterHiveTest, queryWithCudfDisabledRejectsGpuCatalog) {
+  auto rowType = ROW({"c0", "c1"}, BIGINT());
+  auto plan = PlanBuilder(pool_.get())
+                  .startTableScan()
+                  .connectorId(cudf_velox::exec::test::kCudfHiveConnectorId)
+                  .outputType(rowType)
+                  .dataColumns(rowType)
+                  .assignments(
+                      ::facebook::velox::exec::test::HiveConnectorTestBase::
+                          allRegularColumns(rowType))
+                  .endTableScan()
+                  .singleAggregation({}, {"count(c0)"})
+                  .planNode();
+  const auto makeQueryCtx = [&](bool catalogDisabled) {
+    std::unordered_map<std::string, std::shared_ptr<config::ConfigBase>>
+        connectorConfigs;
+    if (catalogDisabled) {
+      connectorConfigs.emplace(
+          cudf_velox::exec::test::kCudfHiveConnectorId,
+          std::make_shared<config::ConfigBase>(
+              std::unordered_map<std::string, std::string>{
+                  {CudfConfig::kCudfEnabled, "false"}}));
+    }
+    return core::QueryCtx::create(
+        executor_.get(),
+        core::QueryConfig({{CudfConfig::kCudfEnabled, "false"}}),
+        std::move(connectorConfigs));
+  };
+
+  VELOX_ASSERT_USER_THROW(
+      rewriteToCudfPlan(plan, makeQueryCtx(false)),
+      "cudf.enabled must be false in the connector session properties of each catalog a query reads when cuDF is disabled for the query: test-cudf-hive");
+
+  // With the catalog turned off as well, the plan runs on the CPU as it is.
+  EXPECT_EQ(rewriteToCudfPlan(plan, makeQueryCtx(true)), plan);
+}
+
 } // namespace
 } // namespace facebook::velox::cudf_velox::test
