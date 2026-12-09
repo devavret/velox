@@ -101,16 +101,30 @@ void addSortingKeys(
   }
 }
 
-// Returns whether 'expression' or one of its inputs has a type with custom
-// comparison.
-bool usesCustomComparison(const core::TypedExprPtr& expression) {
-  if (containsCustomComparison(expression->type())) {
-    return true;
+// Returns 'expression', or the first expression within it, whose type or
+// nested type provides custom comparison, or nullptr if there is none.
+core::TypedExprPtr findCustomComparison(const core::TypedExprPtr& expression) {
+  // The input row holds every column, not just the ones the expression reads.
+  if (expression->isInputKind()) {
+    return nullptr;
   }
-  return std::any_of(
-      expression->inputs().begin(),
-      expression->inputs().end(),
-      [](const auto& input) { return usesCustomComparison(input); });
+  if (containsCustomComparison(expression->type())) {
+    return expression;
+  }
+  for (const auto& input : expression->inputs()) {
+    if (auto found = findCustomComparison(input)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<core::TypedExprPtr> toComparisonKeys(
+    const std::vector<core::FieldAccessTypedExprPtr>& first,
+    const std::vector<core::FieldAccessTypedExprPtr>& second) {
+  std::vector<core::TypedExprPtr> keys(first.begin(), first.end());
+  keys.insert(keys.end(), second.begin(), second.end());
+  return keys;
 }
 
 // Returns whether rank and dense_rank can compare a key of 'type' for
@@ -295,6 +309,45 @@ std::optional<std::string> CudfAggregationNode::unsupportedReasonForSession(
     return std::nullopt;
   }
   return "Aggregation cannot be evaluated by cuDF";
+}
+
+std::vector<core::TypedExprPtr> CudfAggregationNode::comparisonKeys() const {
+  return toComparisonKeys(groupingKeys_, {});
+}
+
+std::vector<core::TypedExprPtr> CudfHashJoinNode::comparisonKeys() const {
+  auto keys = toComparisonKeys(leftKeys_, rightKeys_);
+  if (filter_ != nullptr) {
+    keys.push_back(filter_);
+  }
+  return keys;
+}
+
+std::vector<core::TypedExprPtr> CudfNestedLoopJoinNode::comparisonKeys() const {
+  if (joinCondition_ == nullptr) {
+    return {};
+  }
+  return {joinCondition_};
+}
+
+std::vector<core::TypedExprPtr> CudfOrderByNode::comparisonKeys() const {
+  return toComparisonKeys(sortingKeys_, {});
+}
+
+std::vector<core::TypedExprPtr> CudfTopNNode::comparisonKeys() const {
+  return toComparisonKeys(sortingKeys_, {});
+}
+
+std::vector<core::TypedExprPtr> CudfTopNRowNumberNode::comparisonKeys() const {
+  return toComparisonKeys(partitionKeys_, sortingKeys_);
+}
+
+std::vector<core::TypedExprPtr> CudfMarkDistinctNode::comparisonKeys() const {
+  return toComparisonKeys(distinctKeys_, {});
+}
+
+std::vector<core::TypedExprPtr> CudfWindowNode::comparisonKeys() const {
+  return toComparisonKeys(partitionKeys_, sortingKeys_);
 }
 
 std::optional<std::string> CudfHashJoinNode::unsupportedReasonForSession(
@@ -633,7 +686,8 @@ std::optional<std::string> CudfNestedLoopJoinNode::unsupportedReason(
           "NestedLoopJoin unsupported join type: {}",
           core::JoinTypeName::toName(joinType));
   }
-  if (joinCondition != nullptr && usesCustomComparison(joinCondition)) {
+  if (joinCondition != nullptr &&
+      findCustomComparison(joinCondition) != nullptr) {
     return "NestedLoopJoin condition has custom comparison semantics";
   }
   return std::nullopt;
@@ -832,6 +886,41 @@ std::shared_ptr<const CudfLocalPartitionNode> CudfLocalPartitionNode::create(
 
 namespace detail {
 
+std::optional<std::string> unsupportedReasonForSession(
+    const core::PlanNodePtr& node,
+    const core::QueryCtx& queryCtx) {
+  const auto* cudfNode = dynamic_cast<const CudfPlanNode*>(node.get());
+  std::vector<core::TypedExprPtr> keys;
+  if (cudfNode != nullptr) {
+    keys = cudfNode->comparisonKeys();
+  } else if (
+      const auto* merge = dynamic_cast<const CudfLocalMergeNode*>(node.get())) {
+    keys = toComparisonKeys(merge->sortingKeys(), {});
+  }
+  // Only a key that is not a column, such as a join filter, has constants to
+  // fold.
+  std::optional<FoldingContext> folding;
+  for (const auto& key : keys) {
+    auto checked = key;
+    if (!key->isFieldAccessKind()) {
+      if (!folding.has_value()) {
+        folding.emplace(queryCtx);
+      }
+      checked = expression::optimize(key, folding->queryCtx(), folding->pool());
+    }
+    if (const auto found = findCustomComparison(checked)) {
+      return fmt::format(
+          "Key needs custom comparison, which cuDF does not implement: {} of type {}",
+          found->toString(),
+          found->type()->toString());
+    }
+  }
+  if (cudfNode != nullptr) {
+    return cudfNode->unsupportedReasonForSession(queryCtx);
+  }
+  return std::nullopt;
+}
+
 std::optional<CudfPlanNodeTraits> customCudfPlanNodeTraits(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx) {
@@ -979,14 +1068,13 @@ void validateCudfPlan(
           node->id(),
           node->sources()[0]->outputType()->toString());
     }
-    if (const auto* cudfNode = dynamic_cast<const CudfPlanNode*>(node.get())) {
-      if (auto reason = cudfNode->unsupportedReasonForSession(queryCtx)) {
-        VELOX_USER_FAIL(
-            "cuDF cannot run plan node {} ({}): {}",
-            node->name(),
-            node->id(),
-            *reason);
-      }
+    if (auto reason =
+            cudf_velox::detail::unsupportedReasonForSession(node, queryCtx)) {
+      VELOX_USER_FAIL(
+          "cuDF cannot run plan node {} ({}): {}",
+          node->name(),
+          node->id(),
+          *reason);
     }
     if (traits.outputSource) {
       VELOX_USER_CHECK_LT(

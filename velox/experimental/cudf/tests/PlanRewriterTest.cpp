@@ -34,6 +34,7 @@
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
 
 #include <folly/ScopeGuard.h>
+#include <gmock/gmock.h>
 
 #include <set>
 #include <typeinfo>
@@ -873,6 +874,63 @@ TEST_F(PlanRewriterTest, subclassOfCoreNodeStaysOnCpu) {
     auto adapted = execute(plan, /*useDriverAdapter=*/true);
     EXPECT_TRUE(adapted.operators.contains("FilterProject"));
     EXPECT_FALSE(adapted.operators.contains("CudfFilterProject"));
+  }
+}
+
+// A key of a type with custom comparison keeps the node on the CPU: cuDF
+// would hash, compare or sort its physical value. Only the columns that a key
+// reads count, and each row here also has a custom comparison column that no
+// key reads.
+TEST_F(PlanRewriterTest, customComparisonKeysStayOnCpu) {
+  const auto customType =
+      ::facebook::velox::test::BIGINT_TYPE_WITH_CUSTOM_COMPARISON();
+  // Returns plans that each have 'keyType' in exactly one list of keys and
+  // BIGINT elsewhere.
+  const auto makePlans = [&](const TypePtr& keyType) {
+    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto source = [&](const std::string& prefix) {
+      return PlanBuilder(ids).values({BaseVector::create<RowVector>(
+          ROW(
+              {{prefix + "k", keyType},
+               {prefix + "v", BIGINT()},
+               {prefix + "p", customType}}),
+          0,
+          pool())});
+    };
+    const auto build = source("u_").planNode();
+    return std::vector<core::PlanNodePtr>{
+        source("").singleAggregation({"k"}, {}).planNode(),
+        source("").hashJoin({"k"}, {"u_k"}, build, "", {"v"}).planNode(),
+        source("").hashJoin({"v"}, {"u_v"}, build, "k = u_k", {"v"}).planNode(),
+        source("").nestedLoopJoin(build, "k = u_k", {"v"}).planNode(),
+        source("").orderBy({"k"}, false).planNode(),
+        source("").topN({"k"}, 1, false).planNode(),
+        source("").topNRowNumber({"k"}, {"v"}, 1, true).planNode(),
+        source("").topNRowNumber({"v"}, {"k"}, 1, true).planNode(),
+        source("").markDistinct("m", {"k"}).planNode(),
+        source("").localMerge({"k"}).planNode(),
+        source("")
+            .window({"count(v) over (partition by k order by v)"})
+            .planNode(),
+        source("")
+            .window({"count(v) over (partition by v order by k)"})
+            .planNode(),
+    };
+  };
+
+  for (const auto& keyType :
+       std::vector<TypePtr>{customType, ROW({customType})}) {
+    for (const auto& plan : makePlans(keyType)) {
+      SCOPED_TRACE(plan->toString(true, false));
+      const auto reason = detail::tryLower(plan, *queryCtx_).unsupportedReason;
+      ASSERT_TRUE(reason.has_value());
+      EXPECT_THAT(*reason, testing::HasSubstr("custom comparison"));
+    }
+  }
+  for (const auto& plan : makePlans(BIGINT())) {
+    SCOPED_TRACE(plan->toString(true, false));
+    const auto lowered = detail::tryLower(plan, *queryCtx_);
+    EXPECT_EQ(lowered.unsupportedReason, std::nullopt);
   }
 }
 

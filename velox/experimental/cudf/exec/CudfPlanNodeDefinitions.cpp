@@ -675,18 +675,6 @@ core::PlanNodePtr lowerInPlace(const core::PlanNodePtr& node) {
 
 namespace {
 
-// Returns why the cuDF plan node 'node' cannot run with the session settings
-// of 'queryCtx'. CudfLocalPartitionNode and CudfLocalMergeNode derive from the
-// core nodes and have no session rule.
-std::optional<std::string> unsupportedReasonForSession(
-    const core::PlanNodePtr& node,
-    const core::QueryCtx& queryCtx) {
-  if (const auto* cudfNode = dynamic_cast<const CudfPlanNode*>(node.get())) {
-    return cudfNode->unsupportedReasonForSession(queryCtx);
-  }
-  return std::nullopt;
-}
-
 // Returns 'cudfNode', or why it cannot run with the session settings of
 // 'queryCtx'.
 LoweringResult checkSession(

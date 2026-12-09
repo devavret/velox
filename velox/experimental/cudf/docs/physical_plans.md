@@ -61,7 +61,9 @@ types of the node. The driver adapter, for a join, a local partition and a
 local merge, looks at every node below it: each of those runs as two
 operators in two pipelines, which the driver adapter converts separately, and
 both have to make the same choice. A scan has no cuDF plan node, so its rule
-is `isGpuTableScan()` in `GpuPlacement.h`. The
+is `isGpuTableScan()` in `GpuPlacement.h`. Both also keep a node on the CPU
+when one of its `comparisonKeys()` has a type with custom comparison, such
+as TIMESTAMP WITH TIME ZONE: cuDF compares the physical value. The
 lookup side of an index lookup join is the exception: the join reads the table
 handle of that scan and gets no vectors from it, so the rewriter leaves the
 scan as it is and `validateCudfPlan` asks for no conversion above it. A

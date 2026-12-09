@@ -117,8 +117,8 @@ struct LoweringResult {
 /// rewriter and the cuDF driver adapter both ask here, so the two place nodes
 /// the same way. Asks, in order: whether 'node' has a lowering, the
 /// unsupportedReason() of that lowering, and
-/// CudfPlanNode::unsupportedReasonForSession() of the cuDF plan node that
-/// 'node' lowers to. Whether cuDF supports the input and output types of
+/// detail::unsupportedReasonForSession() of the cuDF plan node that 'node'
+/// lowers to. Whether cuDF supports the input and output types of
 /// 'node' is a separate check that is the same for every node:
 /// isTypeSupportedByCudf().
 ///

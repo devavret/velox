@@ -78,6 +78,16 @@ class CudfPlanNode : public core::PlanNode {
       const core::QueryCtx& /*queryCtx*/) const {
     return std::nullopt;
   }
+
+  /// Returns the expressions whose values this node hashes, compares or
+  /// sorts by: grouping, join, sorting and partition keys, and a join filter.
+  /// cuDF compares the physical value, so a node with a key of a type that
+  /// provides custom comparison cannot run. The plan rewriter, the cuDF
+  /// driver adapter and validateCudfPlan() check the keys through
+  /// detail::unsupportedReasonForSession().
+  virtual std::vector<core::TypedExprPtr> comparisonKeys() const {
+    return {};
+  }
 };
 
 /// Supplies representation and rebuilding support for nodes owned by another
@@ -119,7 +129,7 @@ void unregisterCudfPlanNodeDescriptor(const std::string& name);
 ///
 /// Checks that both ends of every edge agree on Velox or cuDF vectors. Also
 /// asks each cuDF plan node whether it can run with the session settings of
-/// 'queryCtx', through CudfPlanNode::unsupportedReasonForSession(). Pass the
+/// 'queryCtx', through detail::unsupportedReasonForSession(). Pass the
 /// QueryCtx that the task will run with.
 void validateCudfPlan(
     const core::PlanNodePtr& plan,
@@ -127,6 +137,16 @@ void validateCudfPlan(
     VectorRepresentation taskOutput = VectorRepresentation::kVelox);
 
 namespace detail {
+
+/// Returns why the cuDF plan node 'node' cannot run with the session settings
+/// of 'queryCtx', or std::nullopt if it can: a key of CudfPlanNode::
+/// comparisonKeys() needs custom comparison, or CudfPlanNode::
+/// unsupportedReasonForSession() has a reason. Constants are folded first, so
+/// only the columns a key reads count. Checks the sorting keys of a
+/// CudfLocalMergeNode too, which derives from the core node.
+std::optional<std::string> unsupportedReasonForSession(
+    const core::PlanNodePtr& node,
+    const core::QueryCtx& queryCtx);
 
 /// Returns the traits that 'node' declares, as a CudfPlanNode, a local
 /// boundary node or through a registered descriptor. Returns std::nullopt for

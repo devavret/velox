@@ -169,6 +169,8 @@ class CudfAggregationNode : public CudfUnaryPlanNode {
     return step_;
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
+
   const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys() const {
     return groupingKeys_;
   }
@@ -289,6 +291,8 @@ class CudfHashJoinNode : public CudfPlanNode {
     return core::isAntiJoin(joinType_);
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
+
   const std::vector<core::FieldAccessTypedExprPtr>& leftKeys() const {
     return leftKeys_;
   }
@@ -364,6 +368,8 @@ class CudfNestedLoopJoinNode : public CudfPlanNode {
     return joinType_;
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
+
   const core::TypedExprPtr& joinCondition() const {
     return joinCondition_;
   }
@@ -401,6 +407,8 @@ class CudfOrderByNode : public CudfUnaryPlanNode {
   std::string_view name() const override {
     return "CudfOrderBy";
   }
+
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
   const std::vector<core::FieldAccessTypedExprPtr>& sortingKeys() const {
     return sortingKeys_;
@@ -450,6 +458,8 @@ class CudfTopNNode : public CudfUnaryPlanNode {
   std::string_view name() const override {
     return "CudfTopN";
   }
+
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
   const std::vector<core::FieldAccessTypedExprPtr>& sortingKeys() const {
     return sortingKeys_;
@@ -519,6 +529,8 @@ class CudfTopNRowNumberNode : public CudfUnaryPlanNode {
   core::TopNRowNumberNode::RankFunction rankFunction() const {
     return rankFunction_;
   }
+
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
   const std::vector<core::FieldAccessTypedExprPtr>& partitionKeys() const {
     return partitionKeys_;
@@ -758,6 +770,8 @@ class CudfMarkDistinctNode : public CudfUnaryPlanNode {
     return "CudfMarkDistinct";
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
+
   const std::vector<core::FieldAccessTypedExprPtr>& distinctKeys() const {
     return distinctKeys_;
   }
@@ -886,6 +900,8 @@ class CudfWindowNode : public CudfUnaryPlanNode {
   const RowTypePtr& inputType() const {
     return sources_[0]->outputType();
   }
+
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
   const std::vector<core::FieldAccessTypedExprPtr>& partitionKeys() const {
     return partitionKeys_;
