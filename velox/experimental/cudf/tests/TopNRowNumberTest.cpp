@@ -790,8 +790,6 @@ TEST_F(TopNRowNumberTest, unsupportedRankKeys) {
       ARRAY(BIGINT()),
       MAP(BIGINT(), BIGINT()),
       ROW("nested", ARRAY(BIGINT())),
-      TIMESTAMP_WITH_TIME_ZONE(),
-      ROW("nested", TIMESTAMP_WITH_TIME_ZONE()),
   };
   for (const auto& function : {"rank", "dense_rank"}) {
     for (const auto& type : unsupportedSortingTypes) {

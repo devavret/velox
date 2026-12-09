@@ -227,72 +227,10 @@ void CudfHashJoinProbe::doClose() {
   tree_ = {};
 }
 
-void CudfHashJoinBridge::setHashTable(
-    std::optional<CudfHashJoinBridge::hash_type> hashObject) {
-  if (CudfConfig::getInstance().debugEnabled) {
-    VLOG(2) << "Calling CudfHashJoinBridge::setHashTable";
-  }
-  std::vector<ContinuePromise> promises;
-  {
-    std::lock_guard<std::mutex> l(mutex_);
-    VELOX_CHECK(
-        !hashObject_.has_value(),
-        "CudfHashJoinBridge already has a hash table");
-    hashObject_ = std::move(hashObject);
-    promises = std::move(promises_);
-  }
-  notify(std::move(promises));
-}
-
-std::optional<CudfHashJoinBridge::hash_type> CudfHashJoinBridge::hashOrFuture(
-    ContinueFuture* future) {
-  if (CudfConfig::getInstance().debugEnabled) {
-    VLOG(2) << "Calling CudfHashJoinBridge::hashOrFuture";
-  }
-  std::lock_guard<std::mutex> l(mutex_);
-  if (hashObject_.has_value()) {
-    return hashObject_;
-  }
-  if (CudfConfig::getInstance().debugEnabled) {
-    VLOG(2) << "Calling CudfHashJoinBridge::hashOrFuture constructing promise";
-  }
-  promises_.emplace_back("CudfHashJoinBridge::hashOrFuture");
-  if (CudfConfig::getInstance().debugEnabled) {
-    VLOG(2) << "Calling CudfHashJoinBridge::hashOrFuture getSemiFuture";
-  }
-  *future = promises_.back().getSemiFuture();
-  if (CudfConfig::getInstance().debugEnabled) {
-    VLOG(2) << "Calling CudfHashJoinBridge::hashOrFuture returning nullopt";
-  }
-  return std::nullopt;
-}
-
-void CudfHashJoinBridge::setBuildStream(cuda::stream_ref buildStream) {
-  std::lock_guard<std::mutex> l(mutex_);
-  buildStream_ = buildStream;
-}
-
-std::optional<cuda::stream_ref> CudfHashJoinBridge::getBuildStream() {
-  std::lock_guard<std::mutex> l(mutex_);
-  return buildStream_;
-}
-
-void CudfHashJoinBridge::setBuildReadyEvent(
-    std::shared_ptr<CudaEvent> buildReadyEvent) {
-  std::lock_guard<std::mutex> l(mutex_);
-  buildReadyEvent_ = std::move(buildReadyEvent);
-}
-
-std::shared_ptr<CudaEvent> CudfHashJoinBridge::getBuildReadyEvent() {
-  std::lock_guard<std::mutex> l(mutex_);
-  return buildReadyEvent_;
-}
-
 CudfHashJoinBuild::CudfHashJoinBuild(
     int32_t operatorId,
     exec::DriverCtx* driverCtx,
     std::shared_ptr<const CudfHashJoinNode> joinNode)
-    // TODO check outputType should be set or not?
     : CudfJoinBuild(
           operatorId,
           driverCtx,
@@ -390,16 +328,11 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
     shared_tbls.push_back(std::move(tbl));
   }
   // set hash table to CudfHashJoinBridge
-  auto joinBridge = operatorCtx_->task()->getCustomJoinBridge(
-      operatorCtx_->driverCtx()->splitGroupId, planNodeId());
-  auto cudfHashJoinBridge =
-      std::dynamic_pointer_cast<CudfHashJoinBridge>(joinBridge);
-
-  cudfHashJoinBridge->setBuildStream(stream);
-  cudfHashJoinBridge->setBuildReadyEvent(std::move(buildReadyEvent));
-  cudfHashJoinBridge->setHashTable(
-      std::make_optional(
-          std::make_pair(std::move(shared_tbls), std::move(hashObjects))));
+  getCudfJoinBridge<CudfHashJoinBridge>(*operatorCtx_)
+      ->setData(
+          {std::make_pair(std::move(shared_tbls), std::move(hashObjects)),
+           stream,
+           std::move(buildReadyEvent)});
 }
 
 CudfHashJoinProbe::CudfHashJoinProbe(
@@ -864,6 +797,33 @@ CudfHashJoinProbe::JoinOutput CudfHashJoinProbe::filteredOutputIndices(
       stream);
 }
 
+cudf::table_view CudfHashJoinProbe::extendProbeTable(
+    cudf::table_view probeView,
+    std::vector<ColumnOrView>& precomputed,
+    cuda::stream_ref stream) const {
+  if (!joinNode_->filter() || !useAstFilter_ ||
+      leftPrecomputeInstructions_.empty()) {
+    return probeView;
+  }
+  precomputed = precomputeSubexpressions(
+      tableViewToColumnViews(probeView),
+      leftPrecomputeInstructions_,
+      scalars_,
+      probeType_,
+      stream);
+  return makeExtendedTableView(probeView, precomputed);
+}
+
+cudf::table_view CudfHashJoinProbe::extendedBuildTable(
+    size_t batchIndex,
+    cudf::table_view buildView) const {
+  if (!joinNode_->filter() || !useAstFilter_ ||
+      rightPrecomputeInstructions_.empty()) {
+    return buildView;
+  }
+  return cachedExtendedRightViews_[batchIndex];
+}
+
 std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
     cudf::table_view leftTableView,
     cuda::stream_ref stream) {
@@ -874,29 +834,14 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
 
   // Precompute left (probe) table columns if needed (once, outside loop)
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && useAstFilter_ &&
-      !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     auto& hb = hbs[i];
 
-    // Use cached precomputed columns for right (build) table
-    cudf::table_view extendedRightView =
-        (joinNode_->filter() && useAstFilter_ &&
-         !rightPrecomputeInstructions_.empty())
-        ? cachedExtendedRightViews_[i]
-        : rightTableView;
+    auto extendedRightView = extendedBuildTable(i, rightTableView);
 
     // left = probe, right = build
     VELOX_CHECK_NOT_NULL(hb);
@@ -971,17 +916,8 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
 
   // Precompute left (probe) table columns if needed (once, outside loop)
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   // Processes a build batch of join indices: applies the filter (if any),
   // updates probeTracker from post-filter left indices, and appends the result
@@ -991,9 +927,8 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::leftJoin(
                           cudf::table_view rightTableView,
                           size_t buildBatchIdx) {
     if (joinNode_->filter()) {
-      cudf::table_view extendedRightView = !rightPrecomputeInstructions_.empty()
-          ? cachedExtendedRightViews_[buildBatchIdx]
-          : rightTableView;
+      auto extendedRightView =
+          extendedBuildTable(buildBatchIdx, rightTableView);
 
       if (useAstFilter_) {
         // Inline filter_join_indices so we can access post-filter left indices
@@ -1279,6 +1214,11 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
   // rows can be emitted with NULL build columns after the loop.
   ProbeMatchTracker probeTracker(numProbeRows, stream, get_temp_mr());
 
+  // Precompute left (probe) table columns if needed (once, outside loop)
+  std::vector<ColumnOrView> leftPrecomputed;
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
+
   // Helper to accumulate build-side (right) match flags for a build batch.
   auto updateRightMatchedFlags = [&](size_t batchIdx,
                                      cudf::column_view matchedRightIndices,
@@ -1326,10 +1266,11 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::fullJoin(
 
     if (joinNode_->filter()) {
       // Apply filter and keep only pairs where the predicate passes.
+      auto extendedRightView = extendedBuildTable(i, rightTableView);
       auto [filteredLeftJoinIndices, filteredRightJoinIndices] =
           cudf::filter_join_indices(
-              leftTableView,
-              rightTableView,
+              extendedLeftView,
+              extendedRightView,
               leftIndicesCol,
               rightIndicesCol,
               tree_.back(),
@@ -1408,16 +1349,22 @@ CudfHashJoinProbe::leftSemiFilterJoin(
   // probe row is emitted at most once (semi-join semantics).
   ProbeMatchTracker probeTracker(numProbeRows, stream, get_temp_mr());
 
+  // Precompute left (probe) table columns if needed (once, outside loop)
+  std::vector<ColumnOrView> leftPrecomputed;
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
+
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> leftJoinIndices;
 
     if (joinNode_->filter()) {
+      auto extendedRightView = extendedBuildTable(i, rightTableView);
       leftJoinIndices = cudf::mixed_left_semi_join(
           leftTableView.select(leftKeyIndices_),
           rightTableView.select(rightKeyIndices_),
-          leftTableView,
-          rightTableView,
+          extendedLeftView,
+          extendedRightView,
           tree_.back(),
           cudf::null_equality::UNEQUAL,
           stream,
@@ -1603,27 +1550,14 @@ CudfHashJoinProbe::leftSemiProjectJoin(
 
   // Precompute left (probe) table columns if needed for filter
   std::vector<ColumnOrView> leftPrecomputed;
-  cudf::table_view extendedLeftView = leftTableView;
-  if (joinNode_->filter() && !leftPrecomputeInstructions_.empty()) {
-    auto leftColumnViews = tableViewToColumnViews(leftTableView);
-    leftPrecomputed = precomputeSubexpressions(
-        leftColumnViews,
-        leftPrecomputeInstructions_,
-        scalars_,
-        probeType_,
-        stream);
-    extendedLeftView = makeExtendedTableView(leftTableView, leftPrecomputed);
-  }
+  auto extendedLeftView =
+      extendProbeTable(leftTableView, leftPrecomputed, stream);
 
   for (auto i = 0; i < rightTables.size(); i++) {
     auto rightTableView = rightTables[i]->view();
     auto& hb = hbs[i];
 
-    // Use cached precomputed columns for right (build) table
-    cudf::table_view extendedRightView =
-        (joinNode_->filter() && !rightPrecomputeInstructions_.empty())
-        ? cachedExtendedRightViews_[i]
-        : rightTableView;
+    auto extendedRightView = extendedBuildTable(i, rightTableView);
 
     // Step 1: Inner join to get (probe_idx, build_idx) pairs where keys match.
     // Unlike left_join, inner_join only returns valid pairs (no JoinNoMatch).
@@ -1810,11 +1744,7 @@ CudfHashJoinProbe::leftSemiProjectJoin(
           continue;
         }
 
-        // Get extended views for filter evaluation
-        cudf::table_view extendedRightView =
-            (!rightPrecomputeInstructions_.empty())
-            ? cachedExtendedRightViews_[i]
-            : rightTableView;
+        auto extendedRightView = extendedBuildTable(i, rightTableView);
 
         // Type B: Null probe keys × all build rows
         if (probeHasNulls) {
@@ -1975,11 +1905,15 @@ CudfHashJoinProbe::rightSemiFilterJoin(
 
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> rightJoinIndices;
   if (joinNode_->filter()) {
+    std::vector<ColumnOrView> probePrecomputed;
+    auto extendedProbeView =
+        extendProbeTable(leftTableView, probePrecomputed, stream);
+    auto extendedBuildView = extendedBuildTable(0, rightTableView);
     rightJoinIndices = cudf::mixed_left_semi_join(
         rightTableView.select(rightKeyIndices_),
         leftTableView.select(leftKeyIndices_),
-        rightTableView,
-        leftTableView,
+        extendedBuildView,
+        extendedProbeView,
         tree_.back(),
         cudf::null_equality::UNEQUAL,
         stream,
@@ -2044,11 +1978,15 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::antiJoin(
 
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> leftJoinIndices;
   if (joinNode_->filter()) {
+    std::vector<ColumnOrView> leftPrecomputed;
+    auto extendedLeftView =
+        extendProbeTable(leftTableView, leftPrecomputed, stream);
+    auto extendedRightView = extendedBuildTable(0, rightTableView);
     leftJoinIndices = cudf::mixed_left_anti_join(
         leftTableView.select(leftKeyIndices_),
         rightTableView.select(rightKeyIndices_),
-        leftTableView,
-        rightTableView,
+        extendedLeftView,
+        extendedRightView,
         tree_.back(),
         cudf::null_equality::UNEQUAL,
         stream,
@@ -2287,23 +2225,19 @@ exec::BlockingReason CudfHashJoinProbe::isBlocked(ContinueFuture* future) {
     return exec::BlockingReason::kNotBlocked;
   }
 
-  auto joinBridge = operatorCtx_->task()->getCustomJoinBridge(
-      operatorCtx_->driverCtx()->splitGroupId, planNodeId());
-  auto cudfJoinBridge =
-      std::dynamic_pointer_cast<CudfHashJoinBridge>(joinBridge);
-  VELOX_CHECK_NOT_NULL(cudfJoinBridge);
   VELOX_CHECK_NOT_NULL(future);
-  auto hashObject = cudfJoinBridge->hashOrFuture(future);
+  auto buildResult = getCudfJoinBridge<CudfHashJoinBridge>(*operatorCtx_)
+                         ->dataOrFuture(future);
 
-  if (!hashObject.has_value()) {
+  if (!buildResult.has_value()) {
     if (CudfConfig::getInstance().debugEnabled) {
       VLOG(2) << "CudfHashJoinProbe is blocked, waiting for join build";
     }
     return exec::BlockingReason::kWaitForJoinBuild;
   }
-  hashObject_ = std::move(hashObject);
-  buildStream_ = cudfJoinBridge->getBuildStream();
-  buildReadyEvent_ = cudfJoinBridge->getBuildReadyEvent();
+  hashObject_ = std::move(buildResult->payload);
+  buildStream_ = buildResult->buildStream;
+  buildReadyEvent_ = std::move(buildResult->buildReadyEvent);
 
   // Lazy initialize matched flags only when build side is done
   if (joinNode_->isRightJoin() || joinNode_->isFullJoin()) {

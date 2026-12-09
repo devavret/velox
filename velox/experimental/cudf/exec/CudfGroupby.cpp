@@ -1650,7 +1650,6 @@ bool canGroupbyBeEvaluatedByCudf(
     core::AggregationNode::Step step,
     const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
     const std::vector<core::AggregationNode::Aggregate>& aggregates,
-    const core::PlanNode* sourceNode,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool) {
   // Check supported aggregation functions using step-aware aggregation registry
@@ -1680,19 +1679,14 @@ bool canGroupbyBeEvaluatedByCudf(
       continue;
     }
 
-    // Check input expressions can be evaluated by cuDF, expand the input first.
+    // An input is a column of the source or a constant. The aggregation does
+    // not evaluate the expression that a Project below it computes the column
+    // with.
     for (const auto& input : aggregate.call->inputs()) {
-      auto expandedInput = expandFieldReference(input, sourceNode);
-      if (!canExprRunOnGpu(expandedInput, queryCtx, pool)) {
+      if (!canExprRunOnGpu(input, queryCtx, pool)) {
         return false;
       }
     }
-  }
-
-  // Check grouping key expressions
-  if (!canGroupingKeysBeEvaluatedByCudf(
-          groupingKeys, sourceNode, queryCtx, pool)) {
-    return false;
   }
 
   return true;

@@ -22,6 +22,7 @@
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
+#include "velox/experimental/cudf/exec/CudfRowNumber.h"
 #include "velox/experimental/cudf/exec/GpuPlacement.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
@@ -50,6 +51,7 @@
 #include "velox/exec/NestedLoopJoinProbe.h"
 #include "velox/exec/OrderBy.h"
 #include "velox/exec/PartitionedOutput.h"
+#include "velox/exec/RowNumber.h"
 #include "velox/exec/StreamingAggregation.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
@@ -57,10 +59,29 @@
 #include "velox/exec/TopNRowNumber.h"
 #include "velox/exec/Values.h"
 #include "velox/exec/Window.h"
+#include "velox/expression/ExprOptimizer.h"
 
 namespace facebook::velox::cudf_velox {
 
 namespace {
+
+// Returns 'expression', or the first expression within it, whose type or
+// nested type provides custom comparison, or nullptr if there is none.
+core::TypedExprPtr findCustomComparison(const core::TypedExprPtr& expression) {
+  // The input row holds every column, not just the ones the expression reads.
+  if (expression->isInputKind()) {
+    return nullptr;
+  }
+  if (containsCustomComparison(expression->type())) {
+    return expression;
+  }
+  for (const auto& input : expression->inputs()) {
+    if (auto found = findCustomComparison(input)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
 
 bool subtreeHasUnsupportedType(const core::PlanNodePtr& root) {
   return core::PlanNode::findFirstNode(root.get(), [](const auto* node) {
@@ -109,7 +130,39 @@ std::unique_ptr<exec::Operator> createBatchConcat(
           planNode->id(), planNode->sources().at(0)));
 }
 
+std::vector<core::TypedExprPtr> toComparisonKeys(
+    const std::vector<core::FieldAccessTypedExprPtr>& first,
+    const std::vector<core::FieldAccessTypedExprPtr>& second) {
+  std::vector<core::TypedExprPtr> keys(first.begin(), first.end());
+  keys.insert(keys.end(), second.begin(), second.end());
+  return keys;
+}
+
+// CallbackSink and LocalMerge must declare the same keys, or only one side of
+// the merge moves to the GPU.
+std::vector<core::TypedExprPtr> localMergeComparisonKeys(
+    const core::PlanNodePtr& planNode) {
+  auto node = std::dynamic_pointer_cast<const core::LocalMergeNode>(planNode);
+  if (!node) {
+    return {};
+  }
+  return toComparisonKeys(node->sortingKeys(), {});
+}
+
 } // namespace
+
+core::TypedExprPtr OperatorAdapter::findCustomComparisonKey(
+    const core::PlanNodePtr& planNode,
+    core::QueryCtx* queryCtx,
+    memory::MemoryPool* pool) const {
+  for (const auto& key : comparisonKeys(planNode)) {
+    if (auto found =
+            findCustomComparison(expression::optimize(key, queryCtx, pool))) {
+      return found;
+    }
+  }
+  return nullptr;
+}
 
 /// OperatorAdapterRegistry Implementation
 OperatorAdapterRegistry& OperatorAdapterRegistry::getInstance() {
@@ -148,6 +201,21 @@ void OperatorAdapterRegistry::clear() {
   adapters_.clear();
 }
 
+std::optional<std::string> tableScanCannotReadReason(
+    const exec::Operator* op,
+    const core::TableScanNode& tableScanNode) {
+  // The check allocates only from the operator pool, so no connector pool is
+  // needed.
+  const auto connectorQueryCtx = op->operatorCtx()->createConnectorQueryCtx(
+      tableScanNode.tableHandle()->connectorId(),
+      tableScanNode.id(),
+      /*connectorPool=*/nullptr);
+  return tableScanCannotReadReason(
+      tableScanNode,
+      *connectorQueryCtx,
+      *op->operatorCtx()->task()->queryCtx());
+}
+
 /// TableScanAdapter - Keeps original operator (produces GPU output)
 class TableScanAdapter : public OperatorAdapter {
  public:
@@ -179,7 +247,10 @@ class TableScanAdapter : public OperatorAdapter {
         /*connectorPool=*/nullptr);
     std::string reason;
     if (!isGpuTableScan(
-            *tableScanNode, *connectorQueryCtx, ctx->queryConfig(), &reason)) {
+            *tableScanNode,
+            *connectorQueryCtx,
+            *ctx->task->queryCtx(),
+            &reason)) {
       LOG_FALLBACK("{}, PlanNode id: {}", reason, planNode->id());
       return false;
     }
@@ -326,6 +397,16 @@ class AggregationAdapter : public OperatorAdapter {
     return true;
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node =
+        std::dynamic_pointer_cast<const core::AggregationNode>(planNode);
+    if (!node) {
+      return {};
+    }
+    return toComparisonKeys(node->groupingKeys(), {});
+  }
+
   bool acceptsGpuInput() const override {
     return true;
   }
@@ -397,6 +478,19 @@ class CudfHashJoinBaseAdapter : public OperatorAdapter {
     }
 
     return true;
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node = std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
+    if (!node) {
+      return {};
+    }
+    auto keys = toComparisonKeys(node->leftKeys(), node->rightKeys());
+    if (node->filter()) {
+      keys.push_back(node->filter());
+    }
+    return keys;
   }
 };
 
@@ -509,6 +603,16 @@ class CudfNestedLoopJoinBaseAdapter : public OperatorAdapter {
 
     return true;
   }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node =
+        std::dynamic_pointer_cast<const core::NestedLoopJoinNode>(planNode);
+    if (!node || !node->joinCondition()) {
+      return {};
+    }
+    return {node->joinCondition()};
+  }
 };
 
 /// NestedLoopJoinBuildAdapter - Replaces with CudfNestedLoopJoinBuild
@@ -597,6 +701,15 @@ class OrderByAdapter : public OperatorAdapter {
         planNodeCanRunOnGpu(planNode, *ctx->task->queryCtx());
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node = std::dynamic_pointer_cast<const core::OrderByNode>(planNode);
+    if (!node) {
+      return {};
+    }
+    return toComparisonKeys(node->sortingKeys(), {});
+  }
+
   bool acceptsGpuInput() const override {
     return true;
   }
@@ -632,6 +745,15 @@ class TopNAdapter : public OperatorAdapter {
     return std::dynamic_pointer_cast<const core::TopNNode>(planNode) !=
         nullptr &&
         planNodeCanRunOnGpu(planNode, *ctx->task->queryCtx());
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node = std::dynamic_pointer_cast<const core::TopNNode>(planNode);
+    if (!node) {
+      return {};
+    }
+    return toComparisonKeys(node->sortingKeys(), {});
   }
 
   bool acceptsGpuInput() const override {
@@ -675,6 +797,16 @@ class TopNRowNumberAdapter : public OperatorAdapter {
       return false;
     }
     return true;
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node =
+        std::dynamic_pointer_cast<const core::TopNRowNumberNode>(planNode);
+    if (!node) {
+      return {};
+    }
+    return toComparisonKeys(node->partitionKeys(), node->sortingKeys());
   }
 
   bool acceptsGpuInput() const override {
@@ -958,6 +1090,16 @@ class MarkDistinctAdapter : public OperatorAdapter {
     return true;
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node =
+        std::dynamic_pointer_cast<const core::MarkDistinctNode>(planNode);
+    if (!node) {
+      return {};
+    }
+    return toComparisonKeys(node->distinctKeys(), {});
+  }
+
   bool acceptsGpuInput() const override {
     return true;
   }
@@ -1044,6 +1186,11 @@ class CallbackSinkAdapter : public OperatorAdapter {
     return supported;
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    return localMergeComparisonKeys(planNode);
+  }
+
   bool acceptsGpuInput() const override {
     return true;
   }
@@ -1083,6 +1230,11 @@ class LocalMergeAdapter : public OperatorAdapter {
         nullptr &&
         planNodeCanRunOnGpu(planNode, *ctx->task->queryCtx()) &&
         !subtreeHasUnsupportedType(planNode);
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    return localMergeComparisonKeys(planNode);
   }
 
   bool acceptsGpuInput() const override {
@@ -1173,6 +1325,15 @@ class WindowAdapter : public OperatorAdapter {
     return true;
   }
 
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node = std::dynamic_pointer_cast<const core::WindowNode>(planNode);
+    if (!node) {
+      return {};
+    }
+    return toComparisonKeys(node->partitionKeys(), node->sortingKeys());
+  }
+
   bool acceptsGpuInput() const override {
     return true;
   }
@@ -1188,6 +1349,57 @@ class WindowAdapter : public OperatorAdapter {
       int32_t operatorId) const override {
     std::vector<std::unique_ptr<exec::Operator>> result;
     result.push_back(createLoweredOperator(planNode, ctx, operatorId));
+    return result;
+  }
+};
+
+/// RowNumberAdapter - Replaces with CudfRowNumber
+class RowNumberAdapter : public OperatorAdapter {
+ public:
+  RowNumberAdapter() : OperatorAdapter("RowNumber") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return op->is<exec::RowNumber>();
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* /*ctx*/) const override {
+    auto node = std::dynamic_pointer_cast<const core::RowNumberNode>(planNode);
+    if (!node) {
+      return false;
+    }
+    // cuDF would compare the raw values of custom-comparison types.
+    for (const auto& key : node->partitionKeys()) {
+      if (containsCustomComparison(key->type())) {
+        LOG_FALLBACK(
+            "RowNumber: PARTITION BY key {} uses custom comparison type {}, PlanNode id: {}",
+            key->name(),
+            key->type()->toString(),
+            planNode->id());
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool acceptsGpuInput() const override {
+    return true;
+  }
+
+  bool producesGpuOutput() const override {
+    return true;
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto node = std::dynamic_pointer_cast<const core::RowNumberNode>(planNode);
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(std::make_unique<CudfRowNumber>(operatorId, ctx, node));
     return result;
   }
 };
@@ -1370,6 +1582,7 @@ void registerAllOperatorAdapters() {
   registry.registerAdapter(std::make_unique<CallbackSinkAdapter>());
   registry.registerAdapter(std::make_unique<PartitionedOutputAdapter>());
   registry.registerAdapter(std::make_unique<WindowAdapter>());
+  registry.registerAdapter(std::make_unique<RowNumberAdapter>());
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
   registry.registerAdapter(std::make_unique<UcxExchangeAdapter>());
   registry.registerAdapter(std::make_unique<UcxPartitionedOutputAdapter>());

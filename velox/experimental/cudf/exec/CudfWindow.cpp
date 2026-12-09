@@ -293,6 +293,46 @@ std::unique_ptr<cudf::column> computeFullPartitionAverage(
   return std::move(result->release()[0]);
 }
 
+// Computes AVG over a whole partition from input widened to DECIMAL128.
+std::unique_ptr<cudf::column> computeFullPartitionDecimalAverage(
+    const cudf::table_view& partitionKeys,
+    cudf::column_view inputColumn,
+    const TypePtr& resultType,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  VELOX_CHECK(
+      inputColumn.type().id() == cudf::type_id::DECIMAL128,
+      "DECIMAL AVG input must be widened to DECIMAL128 (type is {})",
+      cudf::type_to_name(inputColumn.type()));
+
+  auto const tempResources = tempMrs();
+  auto sumAggregation = cudf::make_sum_aggregation<cudf::rolling_aggregation>();
+  auto const unbounded = cudf::window_bounds::unbounded();
+  auto sum = cudf::grouped_rolling_window(
+      partitionKeys,
+      inputColumn,
+      unbounded,
+      unbounded,
+      /*min_periods=*/1,
+      *sumAggregation,
+      stream,
+      tempResources);
+  auto countAggregation =
+      cudf::make_count_aggregation<cudf::rolling_aggregation>(
+          cudf::null_policy::EXCLUDE);
+  auto count = cudf::grouped_rolling_window(
+      partitionKeys,
+      inputColumn,
+      unbounded,
+      unbounded,
+      /*min_periods=*/1,
+      *countAggregation,
+      stream,
+      tempResources);
+  return finalizeDecimalAverage(
+      std::move(sum), std::move(count), resultType, stream, mr);
+}
+
 bool containsMap(const TypePtr& type) {
   if (type->isMap()) {
     return true;
@@ -605,6 +645,12 @@ std::optional<std::string> CudfWindowNode::unsupportedReason(
       }
     }
 
+    const bool isFullPartition =
+        isFullPartitionFrame(func, !sortingKeys.empty());
+    const bool isDecimalAverage = baseName == "avg" &&
+        !func.functionCall->inputs().empty() &&
+        func.functionCall->inputs()[0]->type()->isDecimal();
+
     if (!func.functionCall->inputs().empty()) {
       const auto& argumentType = func.functionCall->inputs()[0]->type();
 
@@ -612,8 +658,8 @@ std::optional<std::string> CudfWindowNode::unsupportedReason(
           baseName == "sum" && argumentType->isReal();
       // The final integer cast truncates interval means, while Velox rounds
       // them.
-      const bool unsupportedAverage = baseName == "avg" &&
-          (argumentType->isDecimal() || argumentType->isIntervalDayTime());
+      const bool unsupportedAverage =
+          baseName == "avg" && argumentType->isIntervalDayTime();
       const bool unsupportedNestedMinMax =
           (baseName == "min" || baseName == "max") &&
           (argumentType->isArray() || argumentType->isMap() ||
@@ -625,15 +671,46 @@ std::optional<std::string> CudfWindowNode::unsupportedReason(
             baseName,
             argumentType->toString());
       }
+
+      if (isDecimalAverage) {
+        const auto& resultType = func.functionCall->type();
+        if (!resultType->isDecimal()) {
+          return fmt::format(
+              "DECIMAL AVG requires a DECIMAL result type on cuDF: {}",
+              resultType->toString());
+        }
+
+        if (!isFullPartition) {
+          return "DECIMAL AVG only supports partition-wide frames on cuDF";
+        }
+
+        // TODO: Match CPU decimal AVG when the result scale differs from the
+        // input scale (e.g. Spark). Casting an average already rounded at the
+        // input scale loses fractional digits.
+        if (!resultType->equivalent(*argumentType)) {
+          return fmt::format(
+              "DECIMAL AVG result type must match its input type on cuDF: {} vs {}",
+              resultType->toString(),
+              argumentType->toString());
+        }
+
+        const auto precision = getDecimalPrecisionScale(*argumentType).first;
+        if (precision > kMaxOverflowFreeDecimalSumPrecision) {
+          return fmt::format(
+              "DECIMAL AVG precision may overflow the cuDF DECIMAL128 sum: {}",
+              argumentType->toString());
+        }
+      }
     }
 
-    const bool isFullPartition =
-        isFullPartitionFrame(func, !sortingKeys.empty());
     // Full-partition AVG without partition keys uses the global reduction
     // path, which also supports integer and REAL inputs, even with ORDER BY.
-    if (baseName == "avg" && isFullPartition && !partitionKeys.empty() &&
+    if (baseName == "avg" && !isDecimalAverage && isFullPartition &&
+        !partitionKeys.empty() &&
         !func.functionCall->inputs()[0]->type()->isDouble()) {
-      return "Partitioned full-partition AVG requires DOUBLE input";
+      return fmt::format(
+          "Unsupported input type for partition-wide AVG: {}",
+          func.functionCall->inputs()[0]->type()->toString());
     }
 
     const bool usesFrame = baseName == "first_value" ||
@@ -1153,7 +1230,7 @@ RowVectorPtr CudfWindow::doGetOutput() {
 
   std::vector<std::unique_ptr<cudf::column>> windowResultCols(
       windowNode_->windowFunctions().size());
-  std::vector<std::unique_ptr<cudf::column>> decimalSumInputOwners(
+  std::vector<std::unique_ptr<cudf::column>> widenedDecimalInputOwners(
       windowNode_->windowFunctions().size());
   std::vector<RangeRollingBatch> rangeRollingBatches;
   std::vector<std::pair<size_t, std::string>> pendingRanks;
@@ -1220,14 +1297,24 @@ RowVectorPtr CudfWindow::doGetOutput() {
           ? makeCountStarInputColumn(
                 sortedView, logicalRowCount_, countStarColOwner, stream_, mr)
           : sortedView.column(*inputColIdx);
-      if (baseName == "sum" &&
-          func.functionCall->inputs()[0]->type()->isDecimal()) {
+      const bool isDecimalAverage = baseName == "avg" &&
+          func.functionCall->inputs()[0]->type()->isDecimal();
+      const bool isDecimalSum = baseName == "sum" &&
+          func.functionCall->inputs()[0]->type()->isDecimal();
+      if (isDecimalAverage || isDecimalSum) {
         inputCol = castDecimal64InputToDecimal128(
-            inputCol, decimalSumInputOwners[funcIndex], stream_);
+            inputCol, widenedDecimalInputOwners[funcIndex], stream_);
       }
       const bool isFullPartition =
           isFullPartitionFrame(func, !sortKeyIndices_.empty());
-      if (isFullPartition && partKeys.num_columns() == 0 &&
+      if (isDecimalAverage) {
+        VELOX_CHECK(
+            isFullPartition,
+            "DECIMAL AVG only supports partition-wide windows");
+        windowResultCols[funcIndex] = computeFullPartitionDecimalAverage(
+            partKeys, inputCol, func.functionCall->type(), stream_, mr);
+      } else if (
+          isFullPartition && partKeys.num_columns() == 0 &&
           (sortKeyIndices_.empty() || baseName == "avg")) {
         windowResultCols[funcIndex] = computeGlobalAggregate(
             inputCol,

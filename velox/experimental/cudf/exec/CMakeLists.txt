@@ -38,6 +38,7 @@ add_library(
   CudfPlanNodeTranslator.cpp
   CudfPlanRewriter.cpp
   CudfReduce.cpp
+  CudfRowNumber.cpp
   CudfTopN.cpp
   CudfTopNRowNumber.cpp
   CudfWindow.cpp

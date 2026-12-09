@@ -247,7 +247,7 @@ TEST_F(PlanRewriterHiveTest, scanWithUnsupportedRemainingFilterStaysOnCpu) {
   // The fixture disables CPU fallback, and this scan needs it.
   VELOX_ASSERT_USER_THROW(
       rewriteToCudfPlan(plan, queryCtx_),
-      "CPU fallback is disabled for unsupported plan node TableScan (0): TableScan is not supported by the cuDF data source: Remaining filter is not supported by cuDF");
+      "CPU fallback is disabled for unsupported plan node TableScan (0): TableScan is not read on the GPU: Remaining filter is not supported by cuDF");
   queryCtx_ = core::QueryCtx::create(
       executor_.get(),
       core::QueryConfig({{CudfConfig::kCudfAllowCpuFallback, "true"}}));
@@ -266,6 +266,50 @@ TEST_F(PlanRewriterHiveTest, scanWithUnsupportedRemainingFilterStaysOnCpu) {
       .splits(makeCudfHiveConnectorSplits({file}))
       .assertResults(
           "SELECT count(c0), min(c1), max(c1) FROM tmp WHERE c0 <> 1");
+}
+
+// The cuDF connectors read cudf.enabled from the session properties of the
+// catalog. The rewriter asks the connector, so it places the scan the way the
+// connector reads it.
+TEST_F(PlanRewriterHiveTest, catalogWithCudfDisabledScansOnCpu) {
+  auto rowType = ROW({"c0", "c1"}, BIGINT());
+  auto vectors = makeVectors(rowType, 4, 1'000);
+  auto file = common::testutil::TempFilePath::create();
+  writeToFile(file->getPath(), vectors);
+  createDuckDbTable(vectors);
+
+  auto plan = PlanBuilder(pool_.get())
+                  .startTableScan()
+                  .connectorId(cudf_velox::exec::test::kCudfHiveConnectorId)
+                  .outputType(rowType)
+                  .dataColumns(rowType)
+                  .assignments(
+                      ::facebook::velox::exec::test::HiveConnectorTestBase::
+                          allRegularColumns(rowType))
+                  .endTableScan()
+                  .singleAggregation({}, {"count(c0)", "min(c1)", "max(c1)"})
+                  .planNode();
+  queryCtx_ = core::QueryCtx::create(
+      executor_.get(),
+      core::QueryConfig({{CudfConfig::kCudfAllowCpuFallback, "true"}}),
+      {{cudf_velox::exec::test::kCudfHiveConnectorId,
+        std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>{
+                {CudfConfig::kCudfEnabled, "false"}})}});
+
+  auto physical = rewriteToCudfPlan(plan, queryCtx_);
+  ASSERT_TRUE(physical->is<CudfToVeloxNode>());
+  auto aggregation = physical->sources()[0];
+  ASSERT_TRUE(aggregation->is<CudfAggregationNode>());
+  auto conversion = aggregation->sources()[0];
+  ASSERT_TRUE(conversion->is<CudfFromVeloxNode>());
+  EXPECT_TRUE(conversion->sources()[0]->is<core::TableScanNode>());
+
+  ::facebook::velox::exec::test::AssertQueryBuilder(
+      physical, duckDbQueryRunner_)
+      .queryCtx(queryCtx_)
+      .splits(makeCudfHiveConnectorSplits({file}))
+      .assertResults("SELECT count(c0), min(c1), max(c1) FROM tmp");
 }
 
 } // namespace

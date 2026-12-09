@@ -216,6 +216,23 @@ class CoreNodeRebuilder : public core::PlanNodeVisitor {
   }
 
   void visit(
+      const core::ObserveNode& node,
+      core::PlanNodeVisitorContext& context) const override {
+    // ObserveNode has no Builder.
+    if (!isExactly<core::ObserveNode>(node)) {
+      return;
+    }
+    auto& ctx = static_cast<RebuildContext&>(context);
+    VELOX_CHECK_EQ(ctx.sources.size(), 1);
+    ctx.rebuilt = std::make_shared<core::ObserveNode>(
+        node.id(),
+        node.aggregateNames(),
+        node.aggregates(),
+        node.outputType(),
+        ctx.sources[0]);
+  }
+
+  void visit(
       const core::OrderByNode& node,
       core::PlanNodeVisitorContext& context) const override {
     rebuildWithSource(node, context);

@@ -1232,7 +1232,7 @@ TEST_F(PhysicalPlanTest, callerDisablesCpuFallback) {
     EXPECT_EQ(rewrite(scan), scan);
     VELOX_ASSERT_USER_THROW(
         strictRewrite(scan),
-        "CPU fallback is disabled for unsupported plan node TableScan (0): TableScan connector is not CudfHiveConnector or CudfIcebergConnector");
+        "CPU fallback is disabled for unsupported plan node TableScan (0): TableScan is not read on the GPU: Connector is not CudfHiveConnector or CudfIcebergConnector: test-hive");
   }
 }
 

@@ -289,7 +289,7 @@ std::optional<std::string> CudfAggregationNode::unsupportedReasonForSession(
           step_,
           groupingKeys_,
           aggregates_,
-          sources_[0].get(),
+          sources_[0]->outputType(),
           folding.queryCtx(),
           folding.pool())) {
     return std::nullopt;

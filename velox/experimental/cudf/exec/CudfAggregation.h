@@ -194,24 +194,15 @@ void setupGroupingKeyChannelProjections(
 
 // Top-level validation of the fields of an aggregation node: dispatches to
 // groupby or reduce validation based on whether the aggregation is global.
-// 'sourceNode' is the source of the node, or nullptr. `pool` is used to
-// optimize checked expressions during eligibility.
+// 'inputType' is the output type of the source of the node. The answer does
+// not depend on what the source is: the aggregation reads its columns and
+// evaluates no expression of its own. `pool` is used to optimize checked
+// expressions during eligibility.
 bool canBeEvaluatedByCudf(
     core::AggregationNode::Step step,
     const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
     const std::vector<core::AggregationNode::Aggregate>& aggregates,
-    const core::PlanNode* sourceNode,
-    core::QueryCtx* queryCtx,
-    memory::MemoryPool* pool);
-
-// Utility functions shared by groupby and reduce validation.
-core::TypedExprPtr expandFieldReference(
-    const core::TypedExprPtr& expr,
-    const core::PlanNode* sourceNode);
-
-bool canGroupingKeysBeEvaluatedByCudf(
-    const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
-    const core::PlanNode* sourceNode,
+    const RowTypePtr& inputType,
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool);
 

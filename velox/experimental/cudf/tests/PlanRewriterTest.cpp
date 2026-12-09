@@ -475,6 +475,10 @@ TEST_F(PlanRewriterTest, everyAdapterHasPhysicalPlanCoverage) {
       "PartitionedOutput",
       "UcxExchange",
       "UcxPartitionedOutput"};
+  // TODO: Add CudfRowNumberNode. Until then the rewriter keeps a RowNumber on
+  // the CPU.
+  const std::unordered_set<std::string> adaptersWithoutCudfPlanNode{
+      "RowNumber"};
   registerAllOperatorAdapters();
   for (const auto& adapter :
        OperatorAdapterRegistry::getInstance().getAdapters()) {
@@ -482,6 +486,9 @@ TEST_F(PlanRewriterTest, everyAdapterHasPhysicalPlanCoverage) {
     if (adapter->keepOperator()) {
       EXPECT_TRUE(keptOperators.contains(adapter->name()))
           << "Add explicit plan-boundary coverage for this kept adapter";
+      continue;
+    }
+    if (adaptersWithoutCudfPlanNode.contains(adapter->name())) {
       continue;
     }
     auto it = cases.find(adapter->name());

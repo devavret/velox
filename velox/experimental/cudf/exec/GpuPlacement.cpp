@@ -66,63 +66,17 @@ bool containsLegacyCastDependentCast(const core::TypedExprPtr& expr) {
       });
 }
 
-} // namespace
-
-bool isGpuTableScan(
-    const core::TableScanNode& node,
-    const velox::connector::ConnectorQueryCtx& connectorQueryCtx,
-    const core::QueryConfig& queryConfig,
-    std::string* reason) {
-  auto scanConnector = velox::connector::ConnectorRegistry::tryGet(
-      node.tableHandle()->connectorId());
-  if (dynamic_cast<const connector::hive::CudfHiveConnector*>(
-          scanConnector.get()) == nullptr &&
-      dynamic_cast<const connector::hive::iceberg::CudfIcebergConnector*>(
-          scanConnector.get()) == nullptr) {
-    return reject(
-        reason,
-        "TableScan connector is not CudfHiveConnector or CudfIcebergConnector");
-  }
-  if (!isTypeSupportedByCudf(node.outputType())) {
-    return reject(
-        reason,
-        fmt::format(
-            "TableScan output type is unsupported by cuDF: {}",
-            node.outputType()->toString()));
-  }
-  if (const auto unsupported =
-          connector::hive::CudfHiveDataSource::unsupportedReason(
-              node.tableHandle(), connectorQueryCtx)) {
-    return reject(
-        reason,
-        fmt::format(
-            "TableScan is not supported by the cuDF data source: {}",
-            *unsupported));
-  }
-
-  // TODO: Remove this check once the data source folds with the session
-  // QueryConfig (facebookincubator/velox#19476).
-  const auto hiveTableHandle =
-      std::dynamic_pointer_cast<const velox::connector::hive::HiveTableHandle>(
-          node.tableHandle());
-  VELOX_CHECK_NOT_NULL(hiveTableHandle);
-  const auto& remainingFilter = hiveTableHandle->remainingFilter();
-  if (queryConfig.isLegacyCast() && remainingFilter &&
-      containsLegacyCastDependentCast(remainingFilter)) {
-    VELOX_UNSUPPORTED(
-        "Remaining filter with a cast that legacy_cast may change is not supported by the cuDF data source: {}",
-        remainingFilter->toString());
-  }
-  return true;
-}
-
-bool isGpuTableScan(
+// Calls 'ask' with a ConnectorQueryCtx for the scan of 'node' in a plan that
+// has no task yet. It carries what the connector's check reads from one: the
+// session properties of the catalog, the session timezone settings and an
+// expression evaluator. The check folds the remaining filter, which takes an
+// evaluator and a pool. 'queryCtx' is const, so the evaluator runs on a
+// private QueryCtx with the same QueryConfig.
+template <typename TAsk>
+auto withConnectorQueryCtx(
     const core::TableScanNode& node,
     const core::QueryCtx& queryCtx,
-    std::string* reason) {
-  // The check folds the remaining filter, which takes an expression evaluator
-  // and a pool. 'queryCtx' is const, so the evaluator runs on a private
-  // QueryCtx with the same QueryConfig.
+    TAsk&& ask) {
   const auto pool = memory::memoryManager()->addLeafPool();
   const auto evaluatorQueryCtx = core::QueryCtx::create(
       nullptr, core::QueryConfig{queryCtx.queryConfig().rawConfigsCopy()});
@@ -140,8 +94,87 @@ bool isGpuTableScan(
           .adjustTimestampToTimezone(
               queryCtx.queryConfig().adjustTimestampToTimezone())
           .build();
-  return isGpuTableScan(
-      node, *connectorQueryCtx, queryCtx.queryConfig(), reason);
+  return ask(*connectorQueryCtx);
+}
+
+} // namespace
+
+std::optional<std::string> tableScanCannotReadReason(
+    const core::TableScanNode& node,
+    const velox::connector::ConnectorQueryCtx& connectorQueryCtx,
+    const core::QueryCtx& queryCtx) {
+  const auto& connectorId = node.tableHandle()->connectorId();
+  // The query-scoped lookup, which is the one TableScan uses: a query may
+  // override the catalog's connector.
+  const auto scanConnector =
+      velox::connector::ConnectorRegistry::tryGet(queryCtx, connectorId);
+  if (!std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
+          scanConnector) &&
+      !std::dynamic_pointer_cast<
+          connector::hive::iceberg::CudfIcebergConnector>(scanConnector)) {
+    return fmt::format(
+        "Connector is not CudfHiveConnector or CudfIcebergConnector: {}",
+        connectorId);
+  }
+  return connector::hive::CudfHiveDataSource::cannotReadReason(
+      node.outputType(), node.tableHandle(), connectorQueryCtx);
+}
+
+std::optional<std::string> tableScanCannotReadReason(
+    const core::TableScanNode& node,
+    const core::QueryCtx& queryCtx) {
+  return withConnectorQueryCtx(
+      node, queryCtx, [&](const auto& connectorQueryCtx) {
+        return tableScanCannotReadReason(node, connectorQueryCtx, queryCtx);
+      });
+}
+
+void checkTableScanReadsOnCpu(
+    const core::TableScanNode& node,
+    const std::optional<std::string>& cannotReadReason) {
+  VELOX_USER_CHECK(
+      cannotReadReason.has_value(),
+      "cudf.enabled must be false in the connector session properties of "
+      "each catalog a query reads when cuDF is disabled for the query: {}",
+      node.tableHandle()->connectorId());
+}
+
+bool isGpuTableScan(
+    const core::TableScanNode& node,
+    const velox::connector::ConnectorQueryCtx& connectorQueryCtx,
+    const core::QueryCtx& queryCtx,
+    std::string* reason) {
+  if (auto cannotRead =
+          tableScanCannotReadReason(node, connectorQueryCtx, queryCtx)) {
+    return reject(
+        reason,
+        fmt::format("TableScan is not read on the GPU: {}", *cannotRead));
+  }
+
+  // TODO: Remove this check once the data source folds with the session
+  // QueryConfig (facebookincubator/velox#19476).
+  const auto hiveTableHandle =
+      std::dynamic_pointer_cast<const velox::connector::hive::HiveTableHandle>(
+          node.tableHandle());
+  VELOX_CHECK_NOT_NULL(hiveTableHandle);
+  const auto& remainingFilter = hiveTableHandle->remainingFilter();
+  if (queryCtx.queryConfig().isLegacyCast() && remainingFilter &&
+      containsLegacyCastDependentCast(remainingFilter)) {
+    VELOX_UNSUPPORTED(
+        "Remaining filter with a cast that legacy_cast may change is not supported by the cuDF data source: {}",
+        remainingFilter->toString());
+  }
+  return true;
+}
+
+bool isGpuTableScan(
+    const core::TableScanNode& node,
+    const core::QueryCtx& queryCtx,
+    std::string* reason) {
+  return withConnectorQueryCtx(
+      node, queryCtx, [&](const auto& connectorQueryCtx) {
+        return isGpuTableScan(node, connectorQueryCtx, queryCtx, reason);
+      });
 }
 
 bool isIndexLookupSource(const core::PlanNode& node, size_t sourceIndex) {

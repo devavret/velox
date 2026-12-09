@@ -100,13 +100,6 @@ const DeclT* findDeclaration(
   return nullptr;
 }
 
-// Returns the number of payload (dependent) columns of a hash-table entry: the
-// columns after the leading key columns.
-int32_t numPayloadColumns(const HashTableStateDeclaration& declaration) {
-  return static_cast<int32_t>(declaration.schema()->size()) -
-      static_cast<int32_t>(declaration.keyColumns().size());
-}
-
 // Joins the state declarations' toString() outputs with ", " for plan printing.
 std::string declarationsToString(
     const std::vector<StateDeclarationPtr>& declarations) {
@@ -410,6 +403,38 @@ std::vector<PlanNodePtr> FixedPointNode::nestedPlans() const {
   return result;
 }
 
+std::vector<PlanNode::LabeledNestedPlan> FixedPointNode::labeledNestedPlans()
+    const {
+  std::vector<LabeledNestedPlan> labeled;
+  auto addStageLabels = [&](const MultiStagePlan& plan, std::string_view name) {
+    for (const auto& stage : plan.stages()) {
+      if (plan.stages().size() == 1) {
+        labeled.push_back({std::string(name), stage.plan});
+      } else {
+        labeled.push_back(
+            {fmt::format(
+                 "{} stage {}{}",
+                 name,
+                 stage.id,
+                 stage.id == plan.root().id ? ", root" : ""),
+             stage.plan});
+      }
+    }
+  };
+  for (const auto& declaration : stateDeclarations_) {
+    if (declaration->initialPlan() != nullptr) {
+      labeled.push_back(
+          {fmt::format("Initial plan of \"{}\"", declaration->name()),
+           declaration->initialPlan()});
+    }
+  }
+  addStageLabels(body_, "Body");
+  if (convergenceConfig_.plan.has_value()) {
+    addStageLabels(*convergenceConfig_.plan, "Convergence");
+  }
+  return labeled;
+}
+
 bool FixedPointNode::requiresSingleWorker() const {
   if (body_.root().type == StageType::kSingle) {
     return true;
@@ -623,6 +648,29 @@ void validateStages(
 void FixedPointNode::validatePlans() const {
   validateStages(
       body_, "plan", "the rows written back to the output state entry");
+  // A loop runs its plans in sub-tasks that hand observations to no one.
+  const auto checkNoObserve = [](const PlanNode* plan, std::string_view what) {
+    const auto* observe =
+        plan == nullptr ? nullptr : PlanNode::findFirstNode<ObserveNode>(plan);
+    VELOX_USER_CHECK_NULL(
+        observe,
+        "FixedPointNode: an ObserveNode in {} is not supported: {}",
+        what,
+        observe == nullptr ? "" : observe->id());
+  };
+  for (const auto& stage : body_.stages()) {
+    checkNoObserve(stage.plan.get(), "the body");
+  }
+  if (convergenceConfig_.plan.has_value()) {
+    for (const auto& stage : convergenceConfig_.plan->stages()) {
+      checkNoObserve(stage.plan.get(), "the convergence plan");
+    }
+  }
+  for (const auto& declaration : stateDeclarations_) {
+    checkNoObserve(
+        declaration->initialPlan().get(),
+        fmt::format("the initial plan for state {}", declaration->name()));
+  }
 }
 
 void FixedPointNode::validateWorkerCounts() const {
@@ -760,17 +808,7 @@ void FixedPointNode::resolveAndValidateStateReferences() const {
           "table key count for entry: {}",
           join->stateName());
 
-      // The output is the probe input columns followed by the table's payload
-      // (dependent) columns -- the columns after the leading key columns.
       const auto& probeType = join->sources().front()->outputType();
-      const auto numProbe = static_cast<int32_t>(probeType->size());
-      const auto numPayload = numPayloadColumns(*entry);
-      VELOX_USER_CHECK_EQ(
-          static_cast<int32_t>(join->outputType()->size()),
-          numProbe + numPayload,
-          "FixedPointNode: StateHashJoin output arity must equal probe columns "
-          "plus hash table payload columns for entry: {}",
-          join->stateName());
       const auto& entrySchema = entry->schema();
       const auto numKeys = static_cast<int32_t>(entry->keyColumns().size());
       // Probe key i names the probe column matched against build key i, which
@@ -790,25 +828,7 @@ void FixedPointNode::resolveAndValidateStateReferences() const {
             "table build key type: {}",
             probeKey);
       }
-      for (int32_t channel = 0; channel < numProbe; ++channel) {
-        VELOX_USER_CHECK(
-            join->outputType()->childAt(channel)->equivalent(
-                *probeType->childAt(channel)),
-            "FixedPointNode: StateHashJoin output probe column type mismatch at "
-            "channel {} for entry: {}",
-            channel,
-            join->stateName());
-      }
-      for (int32_t channel = 0; channel < numPayload; ++channel) {
-        VELOX_USER_CHECK(
-            join->outputType()
-                ->childAt(numProbe + channel)
-                ->equivalent(*entrySchema->childAt(numKeys + channel)),
-            "FixedPointNode: StateHashJoin output payload column type mismatch "
-            "at channel {} for entry: {}",
-            numProbe + channel,
-            join->stateName());
-      }
+      join->outputProjections(*entrySchema, numKeys);
     }
   }
 
@@ -1201,6 +1221,51 @@ StateHashJoinNode::StateHashJoinNode(
       sources_[0], "StateHashJoin requires a non-null probe source");
   VELOX_USER_CHECK(
       !probeKeys_.empty(), "StateHashJoin requires at least one probe key");
+}
+
+std::pair<std::vector<IdentityProjection>, std::vector<IdentityProjection>>
+StateHashJoinNode::outputProjections(const RowType& tableSchema, size_t numKeys)
+    const {
+  const auto& probeType = sources_[0]->outputType();
+  std::vector<IdentityProjection> probeProjections;
+  std::vector<IdentityProjection> tableProjections;
+  for (column_index_t channel = 0; channel < outputType_->size(); ++channel) {
+    const auto& name = outputType_->nameOf(channel);
+    const auto probeChannel = probeType->getChildIdxIfExists(name);
+    std::optional<column_index_t> payloadColumn;
+    for (auto column = numKeys; column < tableSchema.size(); ++column) {
+      if (tableSchema.nameOf(column) == name) {
+        VELOX_USER_CHECK(
+            !payloadColumn.has_value(),
+            "StateHashJoin table has two payload columns of the same name: {}",
+            name);
+        payloadColumn = column;
+      }
+    }
+    VELOX_USER_CHECK(
+        probeChannel.has_value() || payloadColumn.has_value(),
+        "StateHashJoin output column must be a probe input column or a hash "
+        "table payload column: {}",
+        name);
+    VELOX_USER_CHECK(
+        !probeChannel.has_value() || !payloadColumn.has_value(),
+        "StateHashJoin output column is both a probe input column and a hash "
+        "table payload column: {}",
+        name);
+    const auto& sourceType = probeChannel.has_value()
+        ? probeType->childAt(*probeChannel)
+        : tableSchema.childAt(*payloadColumn);
+    VELOX_USER_CHECK(
+        outputType_->childAt(channel)->equivalent(*sourceType),
+        "StateHashJoin output column type must match its source column: {}",
+        name);
+    if (probeChannel.has_value()) {
+      probeProjections.emplace_back(*probeChannel, channel);
+    } else {
+      tableProjections.emplace_back(*payloadColumn, channel);
+    }
+  }
+  return {std::move(probeProjections), std::move(tableProjections)};
 }
 
 folly::dynamic StateHashJoinNode::serialize() const {
