@@ -2180,6 +2180,44 @@ TEST_F(CudfNestedLoopJoinTest, crossJoinZeroColumnBuildAndOutput) {
   AssertQueryBuilder(plan).assertResults(makeRowVector(ROW({}), 6));
 }
 
+// A join without output columns still reports its row count.
+TEST_F(CudfNestedLoopJoinTest, zeroColumnOutput) {
+  auto probeData = makeRowVector({"p"}, {makeFlatVector<int64_t>({1, 2, 5})});
+  auto buildData = makeRowVector({"b"}, {makeFlatVector<int64_t>({0, 2, 3})});
+
+  auto numOutputRows = [&](const std::string& filter, core::JoinType joinType) {
+    SCOPED_TRACE(fmt::format("{} filter '{}'", joinType, filter));
+    PlanBuilder builder;
+    auto plan = builder.newPlan()
+                    .values({probeData})
+                    .nestedLoopJoin(
+                        builder.newPlan().values({buildData}).planNode(),
+                        filter,
+                        {},
+                        joinType)
+                    .planNode();
+    return AssertQueryBuilder(plan).copyResults(pool())->size();
+  };
+
+  // 'p < b' matches (1, 2), (1, 3) and (2, 3). Probe row 5 and build row 0
+  // have no match.
+  EXPECT_EQ(numOutputRows("p < b", core::JoinType::kInner), 3);
+  EXPECT_EQ(numOutputRows("p < b", core::JoinType::kLeft), 4);
+  EXPECT_EQ(numOutputRows("p < b", core::JoinType::kRight), 4);
+  EXPECT_EQ(numOutputRows("p < b", core::JoinType::kFull), 5);
+
+  // No pair matches.
+  EXPECT_EQ(numOutputRows("p > 100", core::JoinType::kInner), 0);
+  EXPECT_EQ(numOutputRows("p > 100", core::JoinType::kLeft), 3);
+  EXPECT_EQ(numOutputRows("p > 100", core::JoinType::kRight), 3);
+  EXPECT_EQ(numOutputRows("p > 100", core::JoinType::kFull), 6);
+
+  EXPECT_EQ(numOutputRows("", core::JoinType::kInner), 9);
+  EXPECT_EQ(numOutputRows("", core::JoinType::kLeft), 9);
+  EXPECT_EQ(numOutputRows("", core::JoinType::kRight), 9);
+  EXPECT_EQ(numOutputRows("", core::JoinType::kFull), 9);
+}
+
 TEST_F(CudfNestedLoopJoinTest, joinBridgeOnlyForNestedLoopJoinNodes) {
   auto probe = makeNamedRowVector("p0", makeFlatVector<int64_t>({1, 2}));
   auto build = makeNamedRowVector("b0", makeFlatVector<int64_t>({1, 3}));

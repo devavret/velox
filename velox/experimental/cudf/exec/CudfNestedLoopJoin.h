@@ -134,11 +134,18 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   void doClose() override;
 
  private:
+  /// A table of join output rows with its row count. A table without columns
+  /// reports no rows, so the count is carried separately.
+  struct JoinOutput {
+    std::unique_ptr<cudf::table> table;
+    cudf::size_type numRows{0};
+  };
+
   /// Joins a single probe batch against the build table. Uses cuDF cross_join
   /// for regular unfiltered joins and a repeat path for zero-column builds.
   /// Uses conditional_inner_join for filtered joins. Updates probeMatchedFlags_
   /// for left/full joins and buildMatchedFlags_ for right/full joins.
-  std::unique_ptr<cudf::table> joinWithBuildBatch(
+  JoinOutput joinWithBuildBatch(
       cudf::table_view probeTableView,
       cudf::table_view buildView,
       cudf::size_type buildRows,
@@ -154,7 +161,7 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
 
   /// Emits probe rows that had no match across all build batches, with null
   /// build columns. Used for left/full joins after all build batches exhausted.
-  std::unique_ptr<cudf::table> emitProbeMismatchRows(
+  JoinOutput emitProbeMismatchRows(
       cudf::table_view probeTableView,
       cuda::stream_ref stream);
 

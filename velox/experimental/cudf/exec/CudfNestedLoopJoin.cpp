@@ -580,7 +580,7 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::crossJoinZeroColumnBuild(
       withTempMr(get_output_mr()));
 }
 
-std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
+CudfNestedLoopJoinProbe::JoinOutput CudfNestedLoopJoinProbe::joinWithBuildBatch(
     cudf::table_view probeTableView,
     cudf::table_view buildView,
     cudf::size_type buildRows,
@@ -731,16 +731,21 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
     outputLayout_.scatterGatheredBuildColumns(outCols, buildCols);
 
     recordReadCompletion(stream);
-    return std::make_unique<cudf::table>(std::move(outCols));
+    return {
+        std::make_unique<cudf::table>(std::move(outCols)),
+        leftIndicesView.size()};
   }
 
   // Cross-join output is probe_rows x build_rows; fail fast if it overflows
   // cudf::size_type. buildRows is passed separately because a zero-column build
   // table reports num_rows() == 0.
-  checkedCrossJoinOutputRows(probeTableView.num_rows(), buildRows);
+  const auto numOutputRows =
+      checkedCrossJoinOutputRows(probeTableView.num_rows(), buildRows);
 
   if (buildView.num_columns() == 0) {
-    return crossJoinZeroColumnBuild(probeTableView, buildRows, stream);
+    return {
+        crossJoinZeroColumnBuild(probeTableView, buildRows, stream),
+        numOutputRows};
   }
 
   auto crossResult = cudf::cross_join(
@@ -760,10 +765,11 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::joinWithBuildBatch(
   outputLayout_.scatterBuildInputColumns(outCols, allCols, numProbeCols);
 
   recordReadCompletion(stream);
-  return std::make_unique<cudf::table>(std::move(outCols));
+  return {std::make_unique<cudf::table>(std::move(outCols)), numOutputRows};
 }
 
-std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::emitProbeMismatchRows(
+CudfNestedLoopJoinProbe::JoinOutput
+CudfNestedLoopJoinProbe::emitProbeMismatchRows(
     cudf::table_view probeTableView,
     cuda::stream_ref stream) {
   cudf::size_type numUnmatched;
@@ -795,7 +801,7 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::emitProbeMismatchRows(
   }
 
   if (numUnmatched == 0) {
-    return nullptr;
+    return {};
   }
 
   auto numOutputColumns = outputType_->size();
@@ -810,7 +816,7 @@ std::unique_ptr<cudf::table> CudfNestedLoopJoinProbe::emitProbeMismatchRows(
   // Create all-null columns for the build side.
   outputLayout_.fillNullBuildColumns(outCols, numUnmatched, stream);
 
-  return std::make_unique<cudf::table>(std::move(outCols));
+  return {std::make_unique<cudf::table>(std::move(outCols)), numUnmatched};
 }
 
 RowVectorPtr CudfNestedLoopJoinProbe::emitBuildMismatchRows(
@@ -871,11 +877,7 @@ RowVectorPtr CudfNestedLoopJoinProbe::emitBuildMismatchRows(
   auto out = std::make_unique<cudf::table>(std::move(outCols));
   recordReadCompletion(stream);
   return std::make_shared<CudfVector>(
-      operatorCtx_->pool(),
-      outputType_,
-      static_cast<vector_size_t>(numUnmatched),
-      std::move(out),
-      stream);
+      operatorCtx_->pool(), outputType_, numUnmatched, std::move(out), stream);
 }
 
 RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
@@ -1055,10 +1057,13 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
           buildData_->table->view(),
           buildData_->numRows,
           stream);
-      if (result->num_rows() > 0) {
-        auto size = static_cast<vector_size_t>(result->num_rows());
+      if (result.numRows > 0) {
         return std::make_shared<CudfVector>(
-            operatorCtx_->pool(), outputType_, size, std::move(result), stream);
+            operatorCtx_->pool(),
+            outputType_,
+            result.numRows,
+            std::move(result.table),
+            stream);
       }
       // Join produced no matched rows; fall through to mismatch emission.
     }
@@ -1068,13 +1073,12 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         emitProbeMismatchRows(cudfInput->getTableView(), stream);
     input_.reset();
     probeMatchedFlags_.reset();
-    if (mismatchResult && mismatchResult->num_rows() > 0) {
-      auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
+    if (mismatchResult.numRows > 0) {
       return std::make_shared<CudfVector>(
           operatorCtx_->pool(),
           outputType_,
-          size,
-          std::move(mismatchResult),
+          mismatchResult.numRows,
+          std::move(mismatchResult.table),
           stream);
     }
     return nullptr;
@@ -1082,11 +1086,8 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
 
   // Join probe against the single build table.
   if (!buildEmpty_) {
-    // A zero-column cudf table cannot carry its logical row count. For an
-    // unfiltered inner cross join, cardinality is probe rows x build rows.
-    // Filtered and outer joins require separate matched/mismatch accounting.
-    // TODO: Add zero-column output support for filtered and outer nested loop
-    // joins.
+    // An unfiltered inner join without output columns only needs its
+    // cardinality, probe rows x build rows, so the cross join is skipped.
     if (joinType_ == core::JoinType::kInner && !hasFilter_ &&
         outputType_->size() == 0) {
       auto outputRows = checkedCrossJoinOutputRows(
@@ -1108,11 +1109,14 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         buildData_->table->view(),
         buildData_->numRows,
         stream);
-    if (result->num_rows() > 0) {
+    if (result.numRows > 0) {
       input_.reset();
-      auto size = static_cast<vector_size_t>(result->num_rows());
       return std::make_shared<CudfVector>(
-          operatorCtx_->pool(), outputType_, size, std::move(result), stream);
+          operatorCtx_->pool(),
+          outputType_,
+          result.numRows,
+          std::move(result.table),
+          stream);
     }
   }
 
@@ -1122,13 +1126,12 @@ RowVectorPtr CudfNestedLoopJoinProbe::doGetOutput() {
         emitProbeMismatchRows(cudfInput->getTableView(), stream);
     input_.reset();
     probeMatchedFlags_.reset();
-    if (mismatchResult && mismatchResult->num_rows() > 0) {
-      auto size = static_cast<vector_size_t>(mismatchResult->num_rows());
+    if (mismatchResult.numRows > 0) {
       return std::make_shared<CudfVector>(
           operatorCtx_->pool(),
           outputType_,
-          size,
-          std::move(mismatchResult),
+          mismatchResult.numRows,
+          std::move(mismatchResult.table),
           stream);
     }
     return nullptr;
