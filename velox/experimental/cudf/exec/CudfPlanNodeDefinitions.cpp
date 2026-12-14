@@ -167,7 +167,6 @@ struct OrderByDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
         node->sortingKeys(),
         node->sortingOrders(),
         node->isPartial());
@@ -186,7 +185,6 @@ struct TopNDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
         node->sortingKeys(),
         node->sortingOrders(),
         node->count(),

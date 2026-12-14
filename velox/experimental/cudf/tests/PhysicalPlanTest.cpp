@@ -588,7 +588,6 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfOrderByNode>(
         "sort",
         source,
-        input_->rowType(),
         std::move(keys),
         std::move(orders),
         /*isPartial=*/false);
@@ -597,7 +596,6 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfTopNNode>(
         "topn",
         source,
-        input_->rowType(),
         std::move(keys),
         std::move(orders),
         count,
@@ -627,6 +625,54 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
   VELOX_ASSERT_USER_THROW(
       topN({key}, {core::kAscNullsLast}, 0),
       "CudfTopN must specify greater than zero number of rows to keep");
+
+  // A sort keeps the columns of its source, as the core nodes do: it takes no
+  // output type. A replaced source must have the type of the first one.
+  {
+    const auto sort = orderBy({key}, {core::kAscNullsLast});
+    EXPECT_EQ(sort->outputType(), source->outputType());
+    const auto limited = topN({key}, {core::kAscNullsLast}, 1);
+    EXPECT_EQ(limited->outputType(), source->outputType());
+
+    const std::vector<core::PlanNodePtr> sameType{
+        std::make_shared<CudfFromVeloxNode>(
+            "same-upload",
+            PlanBuilder()
+                .values({makeRowVector({"k"}, {makeFlatVector<int64_t>({1})})})
+                .planNode())};
+    EXPECT_EQ(sort->withSources(sameType)->sources(), sameType);
+    EXPECT_EQ(limited->withSources(sameType)->sources(), sameType);
+
+    const std::vector<core::PlanNodePtr> otherType{
+        std::make_shared<CudfFromVeloxNode>(
+            "other-upload",
+            PlanBuilder()
+                .values({makeRowVector({"x"}, {makeFlatVector<int64_t>({1})})})
+                .planNode())};
+    VELOX_ASSERT_USER_THROW(
+        sort->withSources(otherType),
+        "CudfOrderBy must keep the type of its source: ROW<k:BIGINT>, new source has ROW<x:BIGINT>");
+    VELOX_ASSERT_USER_THROW(
+        limited->withSources(otherType),
+        "CudfTopN must keep the type of its source: ROW<k:BIGINT>, new source has ROW<x:BIGINT>");
+
+    // Rebuilding checks the same for every kind of node, here one that has
+    // its own withSources().
+    const core::PlanNodePtr download =
+        std::make_shared<CudfToVeloxNode>("download", source);
+    EXPECT_EQ(
+        detail::rebuildCustomCudfPlanNode(download, sameType)->sources(),
+        sameType);
+    VELOX_ASSERT_USER_THROW(
+        detail::rebuildCustomCudfPlanNode(download, otherType),
+        "Rebuilding CudfToVelox (download) must keep the type of source 0: ROW<k:BIGINT>, new source has ROW<x:BIGINT>");
+    VELOX_ASSERT_USER_THROW(
+        detail::rebuildCustomCudfPlanNode(download, {}),
+        "Rebuilding CudfToVelox (download) must keep its number of sources");
+    VELOX_ASSERT_USER_THROW(
+        detail::rebuildCustomCudfPlanNode(download, {nullptr}),
+        "Rebuilding CudfToVelox (download) must not use a null source");
+  }
 
   // The cuDF limit operator would neither take input nor finish with a count
   // of zero.
@@ -949,7 +995,6 @@ TEST_F(PhysicalPlanTest, cudfMaxDriversLimitsGpuPipelines) {
           "sort",
           std::make_shared<CudfFromVeloxNode>(
               "sort-upload", PlanBuilder().values({input_}, true).planNode()),
-          input_->rowType(),
           std::vector<core::FieldAccessTypedExprPtr>{
               std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "k")},
           std::vector<core::SortOrder>{core::kAscNullsLast},

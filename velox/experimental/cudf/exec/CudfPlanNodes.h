@@ -48,6 +48,15 @@ class CudfUnaryPlanNode : public CudfPlanNode {
   core::PlanNodePtr copyWithSources(
       std::vector<core::PlanNodePtr> sources) const {
     VELOX_CHECK_EQ(sources.size(), 1);
+    VELOX_USER_CHECK_NOT_NULL(sources[0], "{} must have a source", name());
+    // The node was checked against the type of its source, and a node that
+    // keeps the columns of its source took its output type from it.
+    VELOX_USER_CHECK(
+        *sources[0]->outputType() == *sources_[0]->outputType(),
+        "{} must keep the type of its source: {}, new source has {}",
+        name(),
+        sources_[0]->outputType()->toString(),
+        sources[0]->outputType()->toString());
     auto copy = std::make_shared<Node>(static_cast<const Node&>(*this));
     copy->sources_ = std::move(sources);
     return copy;
@@ -394,7 +403,6 @@ class CudfOrderByNode : public CudfUnaryPlanNode {
   CudfOrderByNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
       std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
       std::vector<core::SortOrder> sortingOrders,
       bool isPartial);
@@ -444,7 +452,6 @@ class CudfTopNNode : public CudfUnaryPlanNode {
   CudfTopNNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
       std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
       std::vector<core::SortOrder> sortingOrders,
       int64_t count,

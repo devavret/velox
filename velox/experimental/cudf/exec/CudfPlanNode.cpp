@@ -81,6 +81,14 @@ void checkSortingKeys(
   }
 }
 
+// Returns the output type of 'source', which a sort keeps as its own.
+const RowTypePtr& sortedType(
+    std::string_view nodeName,
+    const core::PlanNodePtr& source) {
+  VELOX_USER_CHECK_NOT_NULL(source, "{} must have a source", nodeName);
+  return source->outputType();
+}
+
 // Writes the names of 'keys' separated by commas.
 void addKeys(
     std::stringstream& stream,
@@ -712,11 +720,10 @@ CudfNestedLoopJoinNode::CudfNestedLoopJoinNode(
 CudfOrderByNode::CudfOrderByNode(
     const core::PlanNodeId& id,
     core::PlanNodePtr source,
-    RowTypePtr outputType,
     std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
     std::vector<core::SortOrder> sortingOrders,
     bool isPartial)
-    : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
+    : CudfUnaryPlanNode(id, source, sortedType("CudfOrderBy", source)),
       sortingKeys_(std::move(sortingKeys)),
       sortingOrders_(std::move(sortingOrders)),
       isPartial_(isPartial) {
@@ -744,12 +751,11 @@ CudfLimitNode::CudfLimitNode(
 CudfTopNNode::CudfTopNNode(
     const core::PlanNodeId& id,
     core::PlanNodePtr source,
-    RowTypePtr outputType,
     std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
     std::vector<core::SortOrder> sortingOrders,
     int64_t count,
     bool isPartial)
-    : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
+    : CudfUnaryPlanNode(id, source, sortedType("CudfTopN", source)),
       sortingKeys_(std::move(sortingKeys)),
       sortingOrders_(std::move(sortingOrders)),
       count_(count),
@@ -982,6 +988,29 @@ core::PlanNodePtr rebuildCustomCudfPlanNode(
     std::vector<core::PlanNodePtr> sources) {
   if (sources == node->sources()) {
     return node;
+  }
+  // The node was built and checked against the types of its sources, and
+  // rebuilding repeats none of that.
+  VELOX_USER_CHECK_EQ(
+      sources.size(),
+      node->sources().size(),
+      "Rebuilding {} ({}) must keep its number of sources",
+      node->name(),
+      node->id());
+  for (size_t i = 0; i < sources.size(); ++i) {
+    VELOX_USER_CHECK_NOT_NULL(
+        sources[i],
+        "Rebuilding {} ({}) must not use a null source",
+        node->name(),
+        node->id());
+    VELOX_USER_CHECK(
+        *sources[i]->outputType() == *node->sources()[i]->outputType(),
+        "Rebuilding {} ({}) must keep the type of source {}: {}, new source has {}",
+        node->name(),
+        node->id(),
+        i,
+        node->sources()[i]->outputType()->toString(),
+        sources[i]->outputType()->toString());
   }
   core::PlanNodePtr rebuilt;
   if (auto* physical = dynamic_cast<const CudfPlanNode*>(node.get())) {

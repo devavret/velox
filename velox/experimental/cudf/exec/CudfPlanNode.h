@@ -63,7 +63,10 @@ class CudfPlanNode : public core::PlanNode {
   virtual CudfPlanNodeTraits cudfTraits() const = 0;
 
   /// Returns the same physical operation with the supplied sources. Retains
-  /// its ID, dynamic type, expressions, and declared output schema.
+  /// its ID, dynamic type, expressions, and declared output schema. Each
+  /// source must have the type of the source it replaces: the node was checked
+  /// against those types when it was built. A node over other input types is a
+  /// new node.
   virtual core::PlanNodePtr withSources(
       std::vector<core::PlanNodePtr> sources) const = 0;
 
@@ -108,7 +111,8 @@ class CudfPlanNodeDescriptor {
       const core::QueryCtx& queryCtx) const = 0;
 
   /// Returns the operation of 'node' over 'sources'. The result must keep the
-  /// ID, the dynamic type and the output schema of 'node'.
+  /// ID, the dynamic type and the output schema of 'node'. Each source has the
+  /// type of the source it replaces.
   virtual core::PlanNodePtr withSources(
       const core::PlanNodePtr& node,
       std::vector<core::PlanNodePtr> sources) const = 0;
@@ -156,8 +160,9 @@ std::optional<CudfPlanNodeTraits> customCudfPlanNodeTraits(
     const core::QueryCtx& queryCtx);
 
 /// Returns 'node' over 'sources', or 'node' itself when the sources are
-/// unchanged. Throws if nothing can rebuild the node, or if the result does
-/// not keep its ID, dynamic type and output schema.
+/// unchanged. Throws if a source does not have the type of the source it
+/// replaces, if nothing can rebuild the node, or if the result does not keep
+/// its ID, dynamic type and output schema.
 core::PlanNodePtr rebuildCustomCudfPlanNode(
     const core::PlanNodePtr& node,
     std::vector<core::PlanNodePtr> sources);

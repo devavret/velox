@@ -582,7 +582,6 @@ class Rewriter {
             std::make_shared<CudfOrderByNode>(
                 newId(node->id() + "_ucx_order"),
                 source,
-                node->outputType(),
                 merge->sortingKeys(),
                 merge->sortingOrders(),
                 false),

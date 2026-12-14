@@ -150,7 +150,8 @@ class owned by another library. Its contract declares:
 - A fixed output representation, an `outputSource` whose representation is
   preserved, or neither for a terminal sink.
 - A rebuilding method that installs new sources while preserving the operation,
-  node ID, dynamic type, and output schema.
+  node ID, dynamic type, and output schema. Each new source has the type of
+  the source it replaces; a node over other input types is built as a new node.
 
 For example, a two-input implementation taking a device input and a host input,
 and producing device vectors, declares:
