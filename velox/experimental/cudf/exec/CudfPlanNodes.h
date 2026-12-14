@@ -572,8 +572,9 @@ class CudfTopNRowNumberNode : public CudfUnaryPlanNode {
 
 /// The core base preserves LocalPlanner's source pipelines and Task queues.
 /// A boundary-only adapter supplies CudfLocalMerge until core has a factory
-/// hook.
-class CudfLocalMergeNode : public core::LocalMergeNode {
+/// hook. Final: LocalPlanner matches the core base class before it asks a
+/// translator, so a subclass could not get an operator of its own.
+class CudfLocalMergeNode final : public core::LocalMergeNode {
  public:
   /// Throws if there is no source, if 'outputType' is not the type of the
   /// sources, or if there is not one sorting order for each sorting key.
@@ -601,7 +602,8 @@ class CudfLocalMergeNode : public core::LocalMergeNode {
 
 /// Explicit device-vector local exchange. Retaining the core base lets Task
 /// provision the existing queues; only producer construction is adapted.
-class CudfLocalPartitionNode : public core::LocalPartitionNode {
+/// Final for the same reason as CudfLocalMergeNode.
+class CudfLocalPartitionNode final : public core::LocalPartitionNode {
  public:
   /// Returns why cuDF cannot partition like 'node', or std::nullopt if it can.
   /// cuDF partitions by hash, round robin, round robin by row and gather, and

@@ -279,9 +279,10 @@ TEST_F(PhysicalPlanTest, validationChecksRepresentations) {
           std::make_shared<NativeGpuNode>("native", values()),
           *queryCtx_,
           Kind::kCudf),
-      "Vector representation mismatch");
+      "Vector representation mismatch at source 0 of NativeGpuForward (native): node takes cuDF vectors, source produces Velox vectors");
   VELOX_ASSERT_THROW(
-      validateCudfPlan(upload, *queryCtx_), "requested task representation");
+      validateCudfPlan(upload, *queryCtx_),
+      "Plan output does not match the requested task representation: task takes Velox vectors, plan produces cuDF vectors");
   auto merge = std::make_shared<core::MergeExchangeNode>(
       "merge",
       input_->rowType(),
@@ -744,10 +745,10 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
       "CudfFilterProject without projections must keep the type of its source");
   VELOX_ASSERT_USER_THROW(
       filterProject(oneColumn, "filter", "project", filter, {key}, true),
-      "CudfFilterProject lazy dereference must be a projection without a filter");
+      "CudfFilterProject lazy dereference must not have a filter");
   VELOX_ASSERT_USER_THROW(
       filterProject(oneColumn, "filter", {}, filter, {}, true),
-      "CudfFilterProject lazy dereference must be a projection without a filter");
+      "CudfFilterProject lazy dereference must be a projection");
   EXPECT_NE(filterProject(oneColumn, "filter", {}, filter, {}), nullptr);
   EXPECT_NE(
       filterProject(twoColumns, {}, "project", noFilter, {key, key}), nullptr);
@@ -1191,7 +1192,7 @@ TEST_F(PhysicalPlanTest, badRebuilderCannotChangeId) {
       "app-test", std::make_shared<AppDescriptor>(false, false, true));
   VELOX_ASSERT_USER_THROW(
       rewrite(app(values(), Need::kCudf, Kind::kCudf)),
-      "Rebuilding AppForward (app) must preserve its ID and dynamic type");
+      "Rebuilding AppForward must preserve its ID");
 }
 
 TEST_F(PhysicalPlanTest, descriptorRegistrationRejectsBadArguments) {

@@ -233,8 +233,11 @@ CudfFilterProjectNode::CudfFilterProjectNode(
       filter_ != nullptr || !filterNodeId_.has_value(),
       "CudfFilterProject filter node ID must come with a filter");
   VELOX_USER_CHECK(
-      !lazyDereference_ || (projectNodeId_.has_value() && filter_ == nullptr),
-      "CudfFilterProject lazy dereference must be a projection without a filter");
+      !lazyDereference_ || projectNodeId_.has_value(),
+      "CudfFilterProject lazy dereference must be a projection");
+  VELOX_USER_CHECK(
+      !lazyDereference_ || filter_ == nullptr,
+      "CudfFilterProject lazy dereference must not have a filter");
   if (projectNodeId_.has_value()) {
     VELOX_USER_CHECK_EQ(
         projections_.size(),
@@ -378,7 +381,7 @@ std::optional<std::string> CudfHashJoinNode::unsupportedReasonForSession(
           folded, sources_[0]->outputType(), sources_[1]->outputType())) {
     return fmt::format(
         "HashJoin filter cannot run as a cuDF AST, which this join type needs: {}",
-        core::JoinTypeName::toName(joinType_));
+        joinType_);
   }
   return std::nullopt;
 }
@@ -612,9 +615,7 @@ std::optional<std::string> CudfHashJoinNode::unsupportedReason(
     case core::JoinType::kAnti:
       break;
     default:
-      return fmt::format(
-          "HashJoin unsupported join type: {}",
-          core::JoinTypeName::toName(joinType));
+      return fmt::format("HashJoin unsupported join type: {}", joinType);
   }
   // TODO: Implement the NOT IN null handling for an anti join with a filter.
   if (joinType == core::JoinType::kAnti && nullAware && hasFilter) {
@@ -702,9 +703,7 @@ std::optional<std::string> CudfNestedLoopJoinNode::unsupportedReason(
     case core::JoinType::kLeftSemiProject:
       break;
     default:
-      return fmt::format(
-          "NestedLoopJoin unsupported join type: {}",
-          core::JoinTypeName::toName(joinType));
+      return fmt::format("NestedLoopJoin unsupported join type: {}", joinType);
   }
   if (joinCondition != nullptr &&
       findCustomComparison(joinCondition) != nullptr) {
@@ -1060,9 +1059,14 @@ core::PlanNodePtr rebuildCustomCudfPlanNode(
       "No rebuilding support for plan node {} ({})",
       node->name(),
       node->id());
+  VELOX_USER_CHECK_EQ(
+      rebuilt->id(),
+      node->id(),
+      "Rebuilding {} must preserve its ID",
+      node->name());
   VELOX_USER_CHECK(
-      rebuilt->id() == node->id() && typeid(*rebuilt) == typeid(*node),
-      "Rebuilding {} ({}) must preserve its ID and dynamic type",
+      typeid(*rebuilt) == typeid(*node),
+      "Rebuilding {} ({}) must preserve its dynamic type",
       node->name(),
       node->id());
   VELOX_USER_CHECK(
@@ -1104,19 +1108,31 @@ void validateCudfPlan(
         "Output contract must be fixed or source-preserving, not both");
     std::vector<Output> outputs;
     for (size_t i = 0; i < traits.inputs.size(); ++i) {
-      auto output = visit(node->sources()[i]);
+      const auto& source = node->sources()[i];
+      if (isIndexLookupSource(*node, i)) {
+        // The join reads only the table handle of this scan, so the scan runs
+        // on neither the CPU nor the GPU and has no representation to check.
+        VELOX_USER_CHECK(
+            ids.insert(source->id()).second,
+            "Duplicate plan node ID: {}",
+            source->id());
+        outputs.push_back(VectorRepresentation::kVelox);
+        continue;
+      }
+      auto output = visit(source);
       VELOX_USER_CHECK(
           output.has_value(), "A terminal sink cannot feed another node");
       const auto need = traits.inputs[i];
       VELOX_USER_CHECK(
-          isIndexLookupSource(*node, i) ||
-              need == InputRepresentation::kEither ||
+          need == InputRepresentation::kEither ||
               (need == InputRepresentation::kCudf) ==
                   (*output == VectorRepresentation::kCudf),
-          "Vector representation mismatch at source {} of {} ({})",
+          "Vector representation mismatch at source {} of {} ({}): node takes {} vectors, source produces {} vectors",
           i,
           node->name(),
-          node->id());
+          node->id(),
+          need == InputRepresentation::kCudf ? "cuDF" : "Velox",
+          *output == VectorRepresentation::kCudf ? "cuDF" : "Velox");
       outputs.push_back(output);
     }
     if (dynamic_cast<const CudfFromVeloxNode*>(node.get()) ||
@@ -1149,6 +1165,8 @@ void validateCudfPlan(
   const auto output = visit(plan);
   VELOX_USER_CHECK(
       !output || *output == taskOutput,
-      "Plan output does not match the requested task representation");
+      "Plan output does not match the requested task representation: task takes {} vectors, plan produces {} vectors",
+      taskOutput == VectorRepresentation::kCudf ? "cuDF" : "Velox",
+      taskOutput == VectorRepresentation::kCudf ? "Velox" : "cuDF");
 }
 } // namespace facebook::velox::cudf_velox

@@ -154,6 +154,90 @@ TEST_F(PlanRewriterHiveTest, indexLookupSourceStaysAsIs) {
   EXPECT_TRUE(join->sources()[0]->sources()[0]->is<CudfFilterProjectNode>());
 }
 
+// The join evaluates the remaining filter of its lookup table on the CPU, so
+// a filter the cuDF data source cannot fold under legacy_cast does not stop
+// the rewrite. The same scan as a pipeline of its own is rejected.
+TEST_F(PlanRewriterHiveTest, indexLookupSourceWithLegacyCastFilter) {
+  auto lookupType = ROW({{"u0", BIGINT()}, {"u1", VARCHAR()}});
+  auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+  auto lookupScan = std::dynamic_pointer_cast<const core::TableScanNode>(
+      PlanBuilder(ids, pool_.get())
+          .startTableScan()
+          .connectorId(cudf_velox::exec::test::kCudfHiveConnectorId)
+          .outputType(lookupType)
+          .dataColumns(lookupType)
+          .indexColumns({"u0"})
+          .assignments(
+              ::facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(lookupType))
+          .remainingFilter("u0 = 1 or u1 = cast(10000000.0 as varchar)")
+          .endTableScan()
+          .planNode());
+  ASSERT_NE(lookupScan, nullptr);
+  auto queryCtx = core::QueryCtx::create(
+      nullptr,
+      core::QueryConfig(
+          {{CudfConfig::kCudfAllowCpuFallback, "true"},
+           {core::QueryConfig::kLegacyCast, "true"}}));
+  VELOX_ASSERT_THROW(
+      rewriteToCudfPlan(lookupScan, queryCtx),
+      "Remaining filter with a cast that legacy_cast may change is not supported by the cuDF data source");
+
+  auto plan =
+      PlanBuilder(ids, pool_.get())
+          .values(makeVectors(ROW({"c0", "c1"}, BIGINT()), 1, 10))
+          .project({"c0 + 1 AS k", "c1"})
+          .indexLookupJoin(
+              {"k"}, {"u0"}, lookupScan, {}, "", false, {"k", "c1", "u1"})
+          .planNode();
+  auto physical = rewriteToCudfPlan(plan, queryCtx);
+  const auto* join = physical->as<core::IndexLookupJoinNode>();
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->lookupSource(), lookupScan);
+  EXPECT_TRUE(join->sources()[0]->is<CudfToVeloxNode>());
+}
+
+// The cuDF data source cannot fold a remaining filter with a cast that
+// legacy_cast changes, so a scan it would read is rejected whether or not CPU
+// fallback is allowed. A scan it cannot read anyway, here for a MAP column,
+// stays on the CPU.
+TEST_F(PlanRewriterHiveTest, legacyCastFilterOnScan) {
+  auto scan = [&](const RowTypePtr& rowType) {
+    return PlanBuilder(pool_.get())
+        .startTableScan()
+        .connectorId(cudf_velox::exec::test::kCudfHiveConnectorId)
+        .outputType(rowType)
+        .dataColumns(rowType)
+        .assignments(
+            ::facebook::velox::exec::test::HiveConnectorTestBase::
+                allRegularColumns(rowType))
+        .remainingFilter("c0 = 1 or c1 = cast(10000000.0 as varchar)")
+        .endTableScan()
+        .planNode();
+  };
+  for (const auto* allowCpuFallback : {"true", "false"}) {
+    SCOPED_TRACE(allowCpuFallback);
+    auto queryCtx = core::QueryCtx::create(
+        nullptr,
+        core::QueryConfig(
+            {{CudfConfig::kCudfAllowCpuFallback, allowCpuFallback},
+             {core::QueryConfig::kLegacyCast, "true"}}));
+    VELOX_ASSERT_THROW(
+        rewriteToCudfPlan(
+            scan(ROW({{"c0", BIGINT()}, {"c1", VARCHAR()}})), queryCtx),
+        "Remaining filter with a cast that legacy_cast may change is not supported by the cuDF data source");
+  }
+
+  auto queryCtx = core::QueryCtx::create(
+      nullptr,
+      core::QueryConfig(
+          {{CudfConfig::kCudfAllowCpuFallback, "true"},
+           {core::QueryConfig::kLegacyCast, "true"}}));
+  auto mapScan = scan(ROW(
+      {{"c0", BIGINT()}, {"c1", VARCHAR()}, {"c2", MAP(BIGINT(), BIGINT())}}));
+  EXPECT_EQ(rewriteToCudfPlan(mapScan, queryCtx), mapScan);
+}
+
 // A right or full join emits the build rows that no probe row matched. With a
 // grouped probe and an ungrouped build, every split group would emit them
 // again, so the task refuses such a join, as it does for a core hash join.

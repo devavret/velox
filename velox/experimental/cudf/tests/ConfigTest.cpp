@@ -77,6 +77,12 @@ TEST(ConfigTest, physicalPlanSettings) {
       initializeMaxDrivers("0"), "cudf.max_drivers must be positive");
   VELOX_ASSERT_USER_THROW(
       initializeMaxDrivers("-2"), "cudf.max_drivers must be positive");
+
+  // A rejected value leaves the setting as it was.
+  VELOX_ASSERT_USER_THROW(
+      config.initialize({{CudfConfig::kCudfMaxDrivers, "0"}}),
+      "cudf.max_drivers must be positive");
+  EXPECT_EQ(config.maxDrivers, 4);
 }
 
 TEST(ConfigTest, rejectsNonPositiveBatchConcatTargets) {

@@ -471,7 +471,7 @@ void CudfHashJoinProbe::initialize() {
   VELOX_CHECK(
       useAstFilter_ || !joinNode_->filterRequiresAst(),
       "The filter of this join type must run as a cuDF AST: {}",
-      core::JoinTypeName::toName(joinNode_->joinType()));
+      joinNode_->joinType());
 
   if (spansBothSides) {
     return;
@@ -2406,7 +2406,7 @@ exec::OperatorSupplier CudfHashJoinBridgeTranslator::toOperatorSupplier(
           hasMixedExecutionGroupJoin(*ctx->task, *cudfJoin)) {
         VELOX_UNSUPPORTED(
             "Hash join currently does not support mixed grouped execution for join type {}",
-            core::JoinTypeName::toName(cudfJoin->joinType()));
+            cudfJoin->joinType());
       }
       return std::make_unique<CudfHashJoinBuild>(operatorId, ctx, cudfJoin);
     };

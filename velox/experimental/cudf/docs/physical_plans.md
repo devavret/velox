@@ -185,6 +185,9 @@ A class that derives from a built-in cuDF plan node, such as `CudfLimitNode`,
 does not get the built-in operator: the built-in translators take only the
 exact built-in classes, because a subclass may add behaviour that their
 operators do not have. Register a `PlanNodeTranslator` for such a class.
+`CudfLocalPartitionNode` and `CudfLocalMergeNode` are final: LocalPlanner
+matches their core base classes before it asks a translator, so a subclass
+could not get an operator of its own.
 
 Register descriptors before planning. Duplicate registration names fail;
 intrinsic node contracts take precedence, followed by registered descriptors

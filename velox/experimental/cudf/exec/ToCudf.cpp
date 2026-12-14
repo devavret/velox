@@ -631,8 +631,9 @@ void CudfConfig::initialize(
     enableDriverAdapter = folly::to<bool>(config[kCudfDriverAdapterEnabled]);
   }
   if (config.find(kCudfMaxDrivers) != config.end()) {
-    maxDrivers = folly::to<int32_t>(config[kCudfMaxDrivers]);
-    VELOX_USER_CHECK_GT(*maxDrivers, 0, "{} must be positive", kCudfMaxDrivers);
+    const auto value = folly::to<int32_t>(config[kCudfMaxDrivers]);
+    VELOX_USER_CHECK_GT(value, 0, "{} must be positive", kCudfMaxDrivers);
+    maxDrivers = value;
   }
   if (config.find(kCudfDebugEnabled) != config.end()) {
     debugEnabled = folly::to<bool>(config[kCudfDebugEnabled]);

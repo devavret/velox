@@ -966,7 +966,7 @@ TEST_F(PlanRewriterTest, lazyDereferenceOverFilterIsRejected) {
       filter);
   VELOX_ASSERT_USER_THROW(
       rewriteToCudfPlan(lazy, queryCtx_),
-      "CudfFilterProject lazy dereference must be a projection without a filter");
+      "CudfFilterProject lazy dereference must not have a filter");
 }
 
 TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
