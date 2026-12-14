@@ -673,6 +673,18 @@ CudfHashJoinNode::CudfHashJoinNode(
         buildKey->name(),
         buildKey->type()->toString());
   }
+  // The same rules as the core::HashJoinNode constructor has for a null-aware
+  // join. CudfHashJoinProbe implements the null handling for one key.
+  if (nullAware_) {
+    VELOX_USER_CHECK(
+        core::isNullAwareSupported(joinType_),
+        "CudfHashJoin null-aware flag is supported only for semi project and anti joins: {}",
+        joinType_);
+    VELOX_USER_CHECK_EQ(
+        leftKeys_.size(),
+        1,
+        "CudfHashJoin null-aware joins allow only one join key");
+  }
   const auto unsupported =
       unsupportedReason(joinType_, nullAware_, filter_ != nullptr);
   VELOX_USER_CHECK(!unsupported.has_value(), "{}", unsupported.value_or(""));

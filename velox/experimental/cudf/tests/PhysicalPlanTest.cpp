@@ -816,6 +816,34 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
       "CudfHashJoin join key types on the probe and build sides must match: k is BIGINT, k is VARCHAR");
   EXPECT_NE(hashJoinOn({key}, {key}), nullptr);
 
+  // The same rules as core::HashJoinNode has for a null-aware join. The
+  // operator implements the null handling for one key.
+  auto nullAwareHashJoin =
+      [&](core::JoinType joinType, Keys keys, RowTypePtr outputType) {
+        return std::make_shared<CudfHashJoinNode>(
+            "join",
+            source,
+            std::make_shared<CudfFromVeloxNode>("build-upload", values()),
+            std::move(outputType),
+            joinType,
+            /*nullAware=*/true,
+            keys,
+            keys,
+            /*filter=*/nullptr);
+      };
+  VELOX_ASSERT_USER_THROW(
+      nullAwareHashJoin(core::JoinType::kInner, {key}, input_->rowType()),
+      "CudfHashJoin null-aware flag is supported only for semi project and anti joins: INNER");
+  VELOX_ASSERT_USER_THROW(
+      nullAwareHashJoin(core::JoinType::kAnti, {key, key}, input_->rowType()),
+      "CudfHashJoin null-aware joins allow only one join key");
+  EXPECT_NE(
+      nullAwareHashJoin(
+          core::JoinType::kLeftSemiProject,
+          {key},
+          ROW({{"k", BIGINT()}, {"match", BOOLEAN()}})),
+      nullptr);
+
   auto nestedLoopJoin = [&](core::JoinType joinType) {
     return std::make_shared<CudfNestedLoopJoinNode>(
         "join",
