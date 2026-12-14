@@ -21,9 +21,13 @@
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/traits.hpp>
+
+#include <algorithm>
 
 namespace facebook::velox::cudf_velox {
 
@@ -55,6 +59,14 @@ CudfGroupId::CudfGroupId(
   numGroupingKeys_ = groupIdNode->numGroupingKeys();
   numGroupingSets_ = groupIdNode->groupingSets().size();
 
+  // The output has the grouping keys in the order of 'groupingKeyInfos'.
+  groupingKeyInputs_.reserve(numGroupingKeys_);
+  for (const auto& groupingKeyInfo : groupIdNode->groupingKeyInfos()) {
+    groupingKeyInputs_.push_back(
+        inputType->getChildIdx(groupingKeyInfo.input->name()));
+  }
+  emptyKeyColumns_.resize(numGroupingKeys_);
+
   // Build groupingKeyMappings_ - one vector per grouping set
   groupingKeyMappings_.reserve(numGroupingSets_);
   for (const auto& groupingSet : groupIdNode->groupingSets()) {
@@ -80,28 +92,28 @@ CudfGroupId::CudfGroupId(
     groupingKeyMappings_.emplace_back(std::move(mappings));
   }
 
+  groupingKeyLeftOut_.reserve(numGroupingKeys_);
+  for (size_t i = 0; i < numGroupingKeys_; ++i) {
+    groupingKeyLeftOut_.push_back(
+        std::ranges::any_of(groupingKeyMappings_, [&](const auto& mapping) {
+          return mapping[i] == kMissingGroupingKey;
+        }));
+  }
+
   // Build aggregationInputs_ - indices of aggregation input columns
   const auto& aggregationInputs = groupIdNode->aggregationInputs();
   aggregationInputs_.reserve(aggregationInputs.size());
   for (const auto& input : aggregationInputs) {
     aggregationInputs_.push_back(inputType->getChildIdx(input->name()));
   }
-
-  // Precompute cudf data types for grouping key columns (used to create
-  // all-null columns for keys not in a grouping set).
-  groupingKeyCudfTypes_.reserve(numGroupingKeys_);
-  for (size_t i = 0; i < numGroupingKeys_; ++i) {
-    groupingKeyCudfTypes_.push_back(
-        veloxToCudfDataType(outputType_->childAt(i)));
-  }
 }
 
 bool CudfGroupId::needsInput() const {
-  return !noMoreInput_ && inputColumns_.empty();
+  return !noMoreInput_ && !hasInput_;
 }
 
 void CudfGroupId::doAddInput(RowVectorPtr input) {
-  VELOX_CHECK(inputColumns_.empty(), "Previous input not fully consumed");
+  VELOX_CHECK(!hasInput_, "Previous input not fully consumed");
 
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input);
   VELOX_CHECK_NOT_NULL(cudfInput, "CudfGroupId expects CudfVector input");
@@ -112,11 +124,19 @@ void CudfGroupId::doAddInput(RowVectorPtr input) {
   // Store input columns for cycling through grouping sets
   auto table = cudfInput->release();
   inputColumns_ = table->release();
+  hasInput_ = true;
+
+  for (size_t i = 0; i < numGroupingKeys_; ++i) {
+    if (groupingKeyLeftOut_[i]) {
+      emptyKeyColumns_[i] =
+          cudf::empty_like(inputColumns_[groupingKeyInputs_[i]]->view());
+    }
+  }
   groupingSetIndex_ = 0;
 }
 
 RowVectorPtr CudfGroupId::doGetOutput() {
-  if (inputColumns_.empty()) {
+  if (!hasInput_) {
     return nullptr;
   }
 
@@ -150,19 +170,39 @@ RowVectorPtr CudfGroupId::doGetOutput() {
     }
   }
 
+  // Gather map that selects no row of a zero-row column, so that every
+  // output row is null. Built for the first string or nested key this
+  // grouping set leaves out; a fixed-width key needs no gather.
+  std::unique_ptr<cudf::column> nullGatherMap;
+
   // Fill in grouping keys
   for (size_t i = 0; i < numGroupingKeys_; ++i) {
     if (mapping[i] == kMissingGroupingKey) {
-      // Create an all-null column for keys not in this grouping set
-      auto nullScalar = cudf::make_default_constructed_scalar(
-          groupingKeyCudfTypes_[i],
-          stream,
-          cudf::memory_resources{tempMr, tempMr});
-      outputColumns[i] = cudf::make_column_from_scalar(
-          *nullScalar,
-          numRows,
+      // Create an all-null column for keys not in this grouping set.
+      VELOX_CHECK_NOT_NULL(emptyKeyColumns_[i]);
+      const auto keyType = emptyKeyColumns_[i]->type();
+      if (cudf::is_fixed_width(keyType)) {
+        outputColumns[i] = cudf::make_fixed_width_column(
+            keyType,
+            numRows,
+            cudf::mask_state::ALL_NULL,
+            stream,
+            cudf::memory_resources{outputMr, tempMr});
+        continue;
+      }
+      if (!nullGatherMap) {
+        cudf::numeric_scalar<cudf::size_type> zero{
+            0, true, stream, cudf::memory_resources{tempMr, tempMr}};
+        nullGatherMap = cudf::make_column_from_scalar(
+            zero, numRows, stream, cudf::memory_resources{tempMr, tempMr});
+      }
+      auto nullKey = cudf::gather(
+          cudf::table_view{{emptyKeyColumns_[i]->view()}},
+          nullGatherMap->view(),
+          cudf::out_of_bounds_policy::NULLIFY,
           stream,
           cudf::memory_resources{outputMr, tempMr});
+      outputColumns[i] = std::move(nullKey->release()[0]);
     } else {
       auto inputIdx = mapping[i];
       if (isLastGroupingSet && inputColumnUsage[inputIdx] == 1) {
@@ -223,6 +263,7 @@ RowVectorPtr CudfGroupId::doGetOutput() {
   if (groupingSetIndex_ == numGroupingSets_) {
     // All grouping sets processed for this input
     inputColumns_.clear();
+    hasInput_ = false;
     groupingSetIndex_ = 0;
   }
 

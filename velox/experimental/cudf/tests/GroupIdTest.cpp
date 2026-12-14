@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -230,6 +231,20 @@ TEST_F(CudfGroupIdTest, groupingSetsEmptyInput) {
       "SELECT k1, k2, sum(a) FROM tmp GROUP BY GROUPING SETS ((k1), (k2))");
 }
 
+// The input has rows but no columns, so the only output column is the group
+// id. Each of the two grouping sets repeats the three input rows.
+TEST_F(CudfGroupIdTest, zeroColumnInput) {
+  auto data = makeRowVector(ROW({}), 3);
+  auto plan =
+      PlanBuilder().values({data, data}).groupId({}, {{}, {}}, {}).planNode();
+  auto expected = makeRowVector(
+      {"group_id"},
+      {makeFlatVector<int64_t>({0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1})});
+  AssertQueryBuilder(plan)
+      .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
+      .assertResults(expected);
+}
+
 // Test: Verify NULL values in non-grouping columns and nulls within grouping
 // key input columns are preserved correctly.
 TEST_F(CudfGroupIdTest, nullHandling) {
@@ -335,6 +350,50 @@ TEST_F(CudfGroupIdTest, stringKeys) {
   assertQuery(
       plan,
       "SELECT k1, k2, sum(a) FROM tmp GROUP BY GROUPING SETS ((k1), (k2))");
+}
+
+// The second grouping set leaves the key out, so the operator fills it with
+// nulls of an array or row type.
+TEST_F(CudfGroupIdTest, nestedKeyLeftOut) {
+  auto testKey = [&](const VectorPtr& key, const VectorPtr& expectedKey) {
+    auto data =
+        makeRowVector({"k", "v"}, {key, makeFlatVector<int64_t>({10, 20})});
+    auto plan = PlanBuilder()
+                    .values({data})
+                    .groupId({"k"}, {{"k"}, {}}, {"v"})
+                    .planNode();
+    auto expected = makeRowVector(
+        {"k", "v", "group_id"},
+        {
+            expectedKey,
+            makeFlatVector<int64_t>({10, 20, 10, 20}),
+            makeFlatVector<int64_t>({0, 0, 1, 1}),
+        });
+    AssertQueryBuilder(plan).assertResults(expected);
+  };
+
+  {
+    SCOPED_TRACE("Array key");
+    testKey(
+        makeArrayVector<int64_t>({{1, 2}, {3}}),
+        makeNullableArrayVector<int64_t>(
+            {{{1, 2}}, {{3}}, std::nullopt, std::nullopt}));
+  }
+  {
+    SCOPED_TRACE("Row key with an array field");
+    auto expectedKey = makeRowVector(
+        {
+            makeFlatVector<int32_t>({1, 2, 0, 0}),
+            makeArrayVector<int64_t>({{1, 2}, {3}, {}, {}}),
+        },
+        [](vector_size_t row) { return row >= 2; });
+    testKey(
+        makeRowVector({
+            makeFlatVector<int32_t>({1, 2}),
+            makeArrayVector<int64_t>({{1, 2}, {3}}),
+        }),
+        expectedKey);
+  }
 }
 
 // Test: Global grouping set (empty grouping set)

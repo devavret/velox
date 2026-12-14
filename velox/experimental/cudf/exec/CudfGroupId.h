@@ -41,7 +41,7 @@ class CudfGroupId : public CudfOperatorBase {
   }
 
   bool isFinished() override {
-    return noMoreInput_ && inputColumns_.empty();
+    return noMoreInput_ && !hasInput_;
   }
 
  protected:
@@ -63,12 +63,27 @@ class CudfGroupId : public CudfOperatorBase {
   /// A list of input column indices corresponding to aggregation inputs.
   std::vector<column_index_t> aggregationInputs_;
 
-  /// Precomputed cudf data types for each grouping key output column, used to
-  /// create all-null columns for keys not in a grouping set.
-  std::vector<cudf::data_type> groupingKeyCudfTypes_;
+  /// Input column of each grouping key, by the position of the key in the
+  /// output.
+  std::vector<column_index_t> groupingKeyInputs_;
+
+  /// Whether some grouping set leaves the grouping key out, by the position
+  /// of the key in the output.
+  std::vector<bool> groupingKeyLeftOut_;
+
+  /// Zero-row copies of the current batch's input columns, one for each
+  /// grouping key that some grouping set leaves out and null for the other
+  /// keys. An all-null key column is built from its copy, so that it has the
+  /// type the key has in the other grouping sets. The type derived from the
+  /// Velox type can differ, as in the unit of a timestamp.
+  std::vector<std::unique_ptr<cudf::column>> emptyKeyColumns_;
 
   /// Stored input columns for cycling through grouping sets.
   std::vector<std::unique_ptr<cudf::column>> inputColumns_;
+
+  /// True while an input batch still has grouping sets to output. Tracked
+  /// apart from 'inputColumns_', which is empty for a batch without columns.
+  bool hasInput_{false};
 
   /// Size of the current input batch.
   cudf::size_type inputSize_{0};

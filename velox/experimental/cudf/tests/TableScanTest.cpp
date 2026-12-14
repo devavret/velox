@@ -2403,6 +2403,58 @@ TEST_F(TableScanTest, nestedTimestampConversionPreservesDate) {
       .assertResults(expected);
 }
 
+// The scan reads timestamps in the reader's unit, not the process-wide one.
+// GroupId must give a key that a grouping set leaves out the type of the
+// scanned column, or the aggregation cannot concatenate the grouping sets.
+TEST_F(TableScanTest, nestedTimestampGroupIdKeyLeftOut) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto input = makeRowVector(
+      {"nested"},
+      {makeRowVector(
+          {"ts", "day"},
+          {
+              makeFlatVector<Timestamp>({Timestamp(1, 0), Timestamp(2, 0)}),
+              makeFlatVector<int32_t>({-1, 1}, DATE()),
+          })});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), input);
+  auto plan = PlanBuilder(pool())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(input->rowType())
+                  .dataColumns(input->rowType())
+                  .endTableScan()
+                  .groupId({"nested"}, {{"nested"}, {}}, {})
+                  .singleAggregation({"nested", "group_id"}, {})
+                  .planNode();
+  auto expected = makeRowVector(
+      {"nested", "group_id"},
+      {
+          makeRowVector(
+              {"ts", "day"},
+              {
+                  makeFlatVector<Timestamp>(
+                      {Timestamp(1, 0), Timestamp(2, 0), Timestamp(0, 0)}),
+                  makeFlatVector<int32_t>({-1, 1, 0}, DATE()),
+              },
+              [](vector_size_t row) { return row == 2; }),
+          makeFlatVector<int64_t>({0, 0, 1}),
+      });
+  AssertQueryBuilder(plan)
+      .connectorSessionProperty(
+          kCudfHiveConnectorId,
+          cudf_velox::connector::hive::CudfHiveConfig::kTimestampTypeSession,
+          std::to_string(
+              static_cast<int>(cudf::type_id::TIMESTAMP_MILLISECONDS)))
+      .split(makeCudfHiveSplit(file->getPath()))
+      .assertResults(expected);
+}
+
 TEST_F(TableScanTest, mixedFileTimestampUnits) {
   auto& config = CudfConfig::getInstance();
   const auto originalUnit = config.timestampUnit;
