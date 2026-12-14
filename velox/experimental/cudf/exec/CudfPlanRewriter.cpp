@@ -54,9 +54,11 @@ struct RebuildContext : public core::PlanNodeVisitorContext {
 };
 
 // Rebuilds a core plan node that stays on the CPU with rewritten sources.
-// Deriving from PlanNodeVisitor makes adding a new core PlanNode a compile
-// error here rather than a runtime failure. Each overload verifies exact
-// dynamic type so subclasses are not silently sliced to their base class.
+// Deriving from PlanNodeVisitor makes adding a new core PlanNode that has a
+// visitor overload a compile error here rather than a runtime failure. A node
+// without one, such as RPCNode, reaches the generic visit() and fails at
+// runtime until it is added there. Each overload verifies exact dynamic type
+// so subclasses are not silently sliced to their base class.
 class CoreNodeRebuilder : public core::PlanNodeVisitor {
  public:
   void visit(
@@ -369,9 +371,24 @@ class CoreNodeRebuilder : public core::PlanNodeVisitor {
 
   void visit(const core::PlanNode& node, core::PlanNodeVisitorContext& context)
       const override {
-    // RPCNode does not override PlanNode::accept(), so it dispatches here.
+    // RPCNode and PythonCallNode do not override PlanNode::accept(), so they
+    // dispatch here.
+    auto& ctx = static_cast<RebuildContext&>(context);
+    if (isExactly<core::PythonCallNode>(node)) {
+      VELOX_CHECK_EQ(ctx.sources.size(), 1);
+      const auto& pythonCall = static_cast<const core::PythonCallNode&>(node);
+      ctx.rebuilt = std::make_shared<core::PythonCallNode>(
+          pythonCall.id(),
+          pythonCall.environmentUri(),
+          pythonCall.pythonVersion(),
+          pythonCall.functions(),
+          pythonCall.names(),
+          pythonCall.calls(),
+          pythonCall.outputType(),
+          ctx.sources[0]);
+      return;
+    }
     if (isExactly<core::RPCNode>(node)) {
-      auto& ctx = static_cast<RebuildContext&>(context);
       VELOX_CHECK_EQ(ctx.sources.size(), 1);
       const auto& rpc = static_cast<const core::RPCNode&>(node);
       ctx.rebuilt = std::make_shared<core::RPCNode>(

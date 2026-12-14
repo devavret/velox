@@ -1004,8 +1004,8 @@ TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
               true)
           .planNode(),
   };
-  // These need an RPC service, vector index format, or fixed-point state to
-  // run.
+  // These need an RPC service, a Python environment, vector index format, or
+  // fixed-point state to run.
   auto queries = makeRowVector(
       {"t0", "t1"},
       {makeFlatVector<int64_t>({1}), makeArrayVector<float>({{1.0f, 0.0f}})});
@@ -1043,8 +1043,23 @@ TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
               core::JoinType::kLeft,
               {{"ivf.nprobe", "4"}})
           .planNode();
+  const auto pythonCallPlan = std::make_shared<core::PythonCallNode>(
+      "python_call",
+      "file:///usr/bin/python3",
+      "3.12",
+      folly::F14FastMap<std::string, core::PythonCallNode::Function>{
+          {"double_it", {"double_it", "double_it code"}}},
+      std::vector<std::string>{"r"},
+      std::vector<core::CallTypedExprPtr>{std::make_shared<core::CallTypedExpr>(
+          BIGINT(),
+          std::vector<core::TypedExprPtr>{
+              std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")},
+          "double_it")},
+      ROW({"c0", "c1", "r"}, BIGINT()),
+      gpuRegion().planNode());
   const std::vector<core::PlanNodePtr> planOnly{
       rpcPlan,
+      pythonCallPlan,
       vectorSearchPlan,
       std::make_shared<core::StateHashJoinNode>(
           "state_join",
@@ -1075,6 +1090,14 @@ TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
     auto physical = checkRewrite(plan);
     if (const auto* rpc = dynamic_cast<const core::RPCNode*>(physical.get())) {
       EXPECT_EQ(rpc->executionPhase(), "SUBMIT");
+    }
+    if (const auto* pythonCall =
+            dynamic_cast<const core::PythonCallNode*>(physical.get())) {
+      EXPECT_EQ(pythonCall->environmentUri(), pythonCallPlan->environmentUri());
+      EXPECT_EQ(pythonCall->pythonVersion(), pythonCallPlan->pythonVersion());
+      EXPECT_TRUE(pythonCall->functions() == pythonCallPlan->functions());
+      EXPECT_EQ(pythonCall->names(), pythonCallPlan->names());
+      EXPECT_EQ(pythonCall->calls(), pythonCallPlan->calls());
     }
   }
 
