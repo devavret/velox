@@ -835,6 +835,24 @@ CudfTopNRowNumberNode::CudfTopNRowNumberNode(
       sortingKeys_.size(),
       sortingOrders_.size(),
       "Number of sorting keys and sorting orders in CudfTopNRowNumber must be the same");
+  // The same rules as core::TopNRowNumberNode has. CudfTopNRowNumber merges
+  // batches on the partition keys followed by the sorting keys, so a column
+  // in both would be a key twice.
+  std::unordered_set<std::string> keyNames;
+  for (const auto& key : partitionKeys_) {
+    VELOX_USER_CHECK_NOT_NULL(key, "CudfTopNRowNumber keys must not be null");
+    VELOX_USER_CHECK(
+        keyNames.insert(key->name()).second,
+        "CudfTopNRowNumber partition keys must be unique. Found duplicate key: {}",
+        key->name());
+  }
+  for (const auto& key : sortingKeys_) {
+    VELOX_USER_CHECK_NOT_NULL(key, "CudfTopNRowNumber keys must not be null");
+    VELOX_USER_CHECK(
+        keyNames.insert(key->name()).second,
+        "CudfTopNRowNumber sorting keys must be unique and not overlap with partition keys. Found duplicate key: {}",
+        key->name());
+  }
   const auto unsupported =
       unsupportedReason(rankFunction_, partitionKeys_, sortingKeys_);
   VELOX_USER_CHECK(!unsupported.has_value(), "{}", unsupported.value_or(""));

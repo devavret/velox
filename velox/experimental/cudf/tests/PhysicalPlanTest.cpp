@@ -916,6 +916,38 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
       topNRowNumberWith({key}, {}, 1),
       "Number of sorting keys and sorting orders in CudfTopNRowNumber must be the same");
 
+  // The operator merges batches on the partition keys followed by the sorting
+  // keys, so a column cannot be in both.
+  auto topNRowNumberOn = [&](Keys partitionKeys, Keys sortingKeys) {
+    Orders orders(sortingKeys.size(), core::kAscNullsLast);
+    return std::make_shared<CudfTopNRowNumberNode>(
+        "topn-row-number",
+        arraySource,
+        arrayInput->rowType(),
+        RankFunction::kRowNumber,
+        std::move(partitionKeys),
+        std::move(sortingKeys),
+        std::move(orders),
+        /*limit=*/1,
+        /*generateRowNumber=*/false);
+  };
+  VELOX_ASSERT_USER_THROW(
+      topNRowNumberOn({key, key}, {arrayKey}),
+      "CudfTopNRowNumber partition keys must be unique. Found duplicate key: k");
+  VELOX_ASSERT_USER_THROW(
+      topNRowNumberOn({key}, {key}),
+      "CudfTopNRowNumber sorting keys must be unique and not overlap with partition keys. Found duplicate key: k");
+  VELOX_ASSERT_USER_THROW(
+      topNRowNumberOn({}, {key, key}),
+      "CudfTopNRowNumber sorting keys must be unique and not overlap with partition keys. Found duplicate key: k");
+  VELOX_ASSERT_USER_THROW(
+      topNRowNumberOn({nullptr}, {key}),
+      "CudfTopNRowNumber keys must not be null");
+  VELOX_ASSERT_USER_THROW(
+      topNRowNumberOn({}, {nullptr}),
+      "CudfTopNRowNumber keys must not be null");
+  EXPECT_NE(topNRowNumberOn({key}, {arrayKey}), nullptr);
+
   auto localPartition = [&](core::PartitionFunctionSpecPtr spec) {
     return std::make_shared<CudfLocalPartitionNode>(
         "local-partition",
