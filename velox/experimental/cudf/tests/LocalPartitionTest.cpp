@@ -272,9 +272,8 @@ TEST_F(LocalPartitionTest, hashKeyNameWithComma) {
   AssertQueryBuilder(plan).maxDrivers(2).assertResults(data);
 }
 
-// cuDF cannot hash a constant key, does not implement a hash spec without
-// keys, and cannot read the keys of a spec whose input type has no serialized
-// form, so the LocalPartition stays on CPU.
+// cuDF cannot hash a constant key and does not implement a hash spec without
+// keys, so the LocalPartition stays on CPU.
 TEST_F(LocalPartitionTest, hashKeysNotOnGpu) {
   auto testCpuPartition = [&](const RowVectorPtr& data,
                               std::vector<column_index_t> keyChannels,
@@ -322,19 +321,6 @@ TEST_F(LocalPartitionTest, hashKeysNotOnGpu) {
   {
     SCOPED_TRACE("No keys");
     testCpuPartition(data, {}, {});
-  }
-  {
-    SCOPED_TRACE("Input type without a serialized form");
-    struct Payload {};
-    auto opaqueData = makeRowVector({
-        makeFlatSequence<int32_t>(0, 100),
-        makeFlatVector<std::shared_ptr<void>>(
-            100,
-            [](auto /*row*/) { return std::make_shared<Payload>(); },
-            /*isNullAt=*/nullptr,
-            OPAQUE<Payload>()),
-    });
-    testCpuPartition(opaqueData, {0}, {});
   }
 }
 
@@ -453,13 +439,16 @@ TEST_F(LocalPartitionTest, roundRobinRowZeroColumns) {
   auto plan = PlanBuilder()
                   .values({data, data, data})
                   .localPartitionRoundRobinRow()
+                  .singleAggregation({}, {"count(1)"})
                   .planNode();
   // The batch size keeps the input vectors apart, so that the partition
-  // counter carries over from one batch to the next.
+  // counter carries over from one batch to the next. Each of the two drivers
+  // counts the rows of its partition: without the carry-over the counts are 6
+  // and 3.
   AssertQueryBuilder(plan)
       .maxDrivers(2)
       .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
-      .assertResults(makeRowVector(ROW({}), 9));
+      .assertResults(makeRowVector({makeFlatVector<int64_t>({5, 4})}));
 }
 
 TEST_F(LocalPartitionTest, roundRobinMultipleSources) {

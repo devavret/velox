@@ -29,7 +29,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <optional>
 
 namespace facebook::velox::cudf_velox {
 
@@ -53,21 +52,6 @@ int64_t retainedBytes(const CudfVector& vector) {
       "CudfVector is too large for local exchange byte accounting");
   return static_cast<int64_t>(bytes);
 }
-
-// Returns the channels of the hash keys in the input type, with
-// 'kConstantChannel' for a constant key. The spec exposes the channels only in
-// its serialized form, which also holds the input type. Returns std::nullopt
-// if that type cannot be serialized, as with an OPAQUE type that has no
-// registered serialization name.
-std::optional<std::vector<column_index_t>> hashKeyChannels(
-    const exec::HashPartitionFunctionSpec& spec) {
-  try {
-    return ISerializable::deserialize<std::vector<column_index_t>>(
-        spec.serialize()["keyChannels"]);
-  } catch (const VeloxException&) {
-    return std::nullopt;
-  }
-}
 } // namespace
 
 bool CudfLocalPartition::shouldReplace(
@@ -79,9 +63,9 @@ bool CudfLocalPartition::shouldReplace(
     // A constant key has no input column to hash. Without keys the CPU
     // operator sends every row to the first partition, which this operator
     // does not implement.
-    const auto keyChannels = hashKeyChannels(*hashFunctionSpec);
-    return keyChannels.has_value() && !keyChannels->empty() &&
-        std::ranges::find(*keyChannels, kConstantChannel) == keyChannels->end();
+    const auto& keyChannels = hashFunctionSpec->keyChannels();
+    return !keyChannels.empty() &&
+        std::ranges::find(keyChannels, kConstantChannel) == keyChannels.end();
   }
   if (isAnyOf<
           exec::RoundRobinPartitionFunctionSpec,
@@ -121,11 +105,7 @@ CudfLocalPartition::CudfLocalPartition(
       &planNode->partitionFunctionSpec());
 
   if (hashFunctionSpec) {
-    auto keyChannels = hashKeyChannels(*hashFunctionSpec);
-    VELOX_CHECK(
-        keyChannels.has_value(),
-        "CudfLocalPartition cannot read the hash keys of the partition spec");
-    partitionKeyIndices_ = std::move(*keyChannels);
+    partitionKeyIndices_ = hashFunctionSpec->keyChannels();
     for (const auto channel : partitionKeyIndices_) {
       VELOX_CHECK_NE(
           channel,
