@@ -252,6 +252,23 @@ TEST_F(TopNTest, multiBatch) {
   testSingleKey(vectors, "c2", 2'500);
 }
 
+// A count above the int32 range keeps every row of a smaller input.
+TEST_F(TopNTest, countAboveInt32Max) {
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(100, [](auto row) { return (row * 37) % 100; }),
+  });
+  createDuckDbTable({data});
+
+  for (const int64_t count : {3'000'000'000LL, 4'294'967'301LL}) {
+    SCOPED_TRACE(count);
+    auto plan =
+        PlanBuilder().values({data}).topN({"c0"}, count, false).planNode();
+    AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .assertResults(
+            "SELECT * FROM tmp ORDER BY c0", std::vector<uint32_t>{0});
+  }
+}
+
 TEST_F(TopNTest, numericTopNSynchronization) {
   constexpr vector_size_t batchSize = 132000;
   constexpr int32_t numBatches = 6;

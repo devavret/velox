@@ -747,7 +747,7 @@ CudfTopNNode::CudfTopNNode(
     RowTypePtr outputType,
     std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
     std::vector<core::SortOrder> sortingOrders,
-    int32_t count,
+    int64_t count,
     bool isPartial)
     : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
       sortingKeys_(std::move(sortingKeys)),

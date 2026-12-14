@@ -447,7 +447,7 @@ class CudfTopNNode : public CudfUnaryPlanNode {
       RowTypePtr outputType,
       std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
       std::vector<core::SortOrder> sortingOrders,
-      int32_t count,
+      int64_t count,
       bool isPartial);
 
   core::PlanNodePtr withSources(
@@ -469,7 +469,7 @@ class CudfTopNNode : public CudfUnaryPlanNode {
     return sortingOrders_;
   }
 
-  int32_t count() const {
+  int64_t count() const {
     return count_;
   }
 
@@ -486,7 +486,7 @@ class CudfTopNNode : public CudfUnaryPlanNode {
 
   const std::vector<core::FieldAccessTypedExprPtr> sortingKeys_;
   const std::vector<core::SortOrder> sortingOrders_;
-  const int32_t count_;
+  const int64_t count_;
   const bool isPartial_;
 };
 
