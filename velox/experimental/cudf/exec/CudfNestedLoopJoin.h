@@ -255,6 +255,15 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   // peers in noMoreInput() before the last driver emits unmatched build rows.
   std::unique_ptr<cudf::column> buildMatchedFlags_;
 
+  // True once this driver received a probe batch with rows. Read by the last
+  // driver of an unfiltered right/full join in noMoreInput().
+  bool receivedProbeRows_{false};
+
+  // Set by the last driver of an unfiltered right/full join when no driver
+  // received a probe row, so that every build row is emitted with null probe
+  // columns.
+  bool allBuildRowsUnmatched_{false};
+
   // Multi-driver coordination for right/full join build mismatch emission.
   bool isLastDriver_{false};
   ContinueFuture peerFuture_{ContinueFuture::makeEmpty()};

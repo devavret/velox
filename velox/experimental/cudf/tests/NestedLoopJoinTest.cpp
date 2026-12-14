@@ -1061,6 +1061,30 @@ TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyProbe) {
   assertQuery(plan, "SELECT t.c0, u.c0 FROM t RIGHT JOIN u ON t.c0 < u.c0");
 }
 
+// Right join without a filter and with an empty probe: no probe row matches
+// the build rows, so each is emitted with null probe columns.
+TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyProbeWithoutFilter) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({10, 20})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVectors)
+                  .nestedLoopJoin(
+                      builder.newPlan()
+                          .values(buildVectors)
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      {"c0", "u_c0"},
+                      core::JoinType::kRight)
+                  .planNode();
+
+  assertQuery(plan, "SELECT t.c0, u.c0 FROM t RIGHT JOIN u ON true");
+}
+
 // Right join with empty build: no output.
 TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyBuild) {
   auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
@@ -1307,6 +1331,150 @@ TEST_F(CudfNestedLoopJoinTest, fullJoinEmptyProbe) {
 
   assertQuery(
       plan, "SELECT t.c0, u.c0 FROM t FULL OUTER JOIN u ON t.c0 < u.c0");
+}
+
+// Full join without a filter and with an empty probe: each build row is
+// emitted with null probe columns.
+TEST_F(CudfNestedLoopJoinTest, fullJoinEmptyProbeWithoutFilter) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({10, 20})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVectors)
+                  .nestedLoopJoin(
+                      builder.newPlan()
+                          .values(buildVectors)
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      {"c0", "u_c0"},
+                      core::JoinType::kFull)
+                  .planNode();
+
+  assertQuery(plan, "SELECT t.c0, u.c0 FROM t FULL OUTER JOIN u ON true");
+}
+
+// Right and full joins without a filter and with an empty probe keep the
+// number of build rows when the join produces no columns.
+TEST_F(CudfNestedLoopJoinTest, emptyProbeWithoutFilterZeroColumnOutput) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({10, 20})})};
+
+  for (auto joinType : {core::JoinType::kRight, core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    PlanBuilder builder;
+    auto plan = builder.newPlan()
+                    .values(probeVectors)
+                    .nestedLoopJoin(
+                        builder.newPlan()
+                            .values(buildVectors)
+                            .project({"c0 AS u_c0"})
+                            .planNode(),
+                        {},
+                        joinType)
+                    .planNode();
+
+    AssertQueryBuilder(plan).assertResults(makeRowVector(ROW({}), 2));
+  }
+}
+
+// Several probe drivers, none of which receives a row: the build rows are
+// emitted once, by the last driver.
+TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyProbeWithoutFilterMultiDriver) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({10, 20})})};
+
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values({probeVectors}, true)
+                  .nestedLoopJoin(
+                      builder.newPlan()
+                          .values(buildVectors)
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      {"c0", "u_c0"},
+                      core::JoinType::kRight)
+                  .planNode();
+
+  AssertQueryBuilder(plan).maxDrivers(3).assertResults(makeRowVector(
+      {"c0", "u_c0"},
+      {makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt}),
+       makeFlatVector<int32_t>({10, 20})}));
+}
+
+// Several probe drivers, only one of which receives rows: every build row
+// matched, so none is emitted again with null probe columns.
+TEST_F(CudfNestedLoopJoinTest, rightJoinWithoutFilterSomeProbeDriversEmpty) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({1, 1, 1})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({10, 20})})};
+
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values(probeVectors)
+                  .localPartition({"c0"})
+                  .nestedLoopJoin(
+                      builder.newPlan()
+                          .values(buildVectors)
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      {"c0", "u_c0"},
+                      core::JoinType::kRight)
+                  .planNode();
+
+  AssertQueryBuilder(plan).maxDrivers(3).assertResults(makeRowVector(
+      {"c0", "u_c0"},
+      {makeFlatVector<int32_t>({1, 1, 1, 1, 1, 1}),
+       makeFlatVector<int32_t>({10, 20, 10, 20, 10, 20})}));
+}
+
+// Both sides run grouped, so each split group has its own build. The probe of
+// group 0 is empty after the filter and the probe of group 1 is not.
+TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyProbeWithoutFilterGrouped) {
+  auto probeFile0 =
+      writeToFile({makeRowVector({"p"}, {makeFlatVector<int64_t>({1})})});
+  auto probeFile1 =
+      writeToFile({makeRowVector({"p"}, {makeFlatVector<int64_t>({200})})});
+  auto buildFile0 =
+      writeToFile({makeRowVector({"b"}, {makeFlatVector<int64_t>({10, 20})})});
+  auto buildFile1 =
+      writeToFile({makeRowVector({"b"}, {makeFlatVector<int64_t>({30})})});
+
+  PlanBuilder builder(pool());
+  core::PlanNodeId probeScanNodeId;
+  core::PlanNodeId buildScanNodeId;
+  auto plan = builder.tableScan(ROW("p", BIGINT()))
+                  .capturePlanNodeId(probeScanNodeId)
+                  .filter("p > 100")
+                  .nestedLoopJoin(
+                      builder.newPlan()
+                          .tableScan(ROW("b", BIGINT()))
+                          .capturePlanNodeId(buildScanNodeId)
+                          .planNode(),
+                      {"p", "b"},
+                      core::JoinType::kRight)
+                  .planNode();
+
+  std::vector<exec::Split> probeSplits;
+  probeSplits.emplace_back(makeHiveConnectorSplit(probeFile0->getPath()), 0);
+  probeSplits.emplace_back(makeHiveConnectorSplit(probeFile1->getPath()), 1);
+  std::vector<exec::Split> buildSplits;
+  buildSplits.emplace_back(makeHiveConnectorSplit(buildFile0->getPath()), 0);
+  buildSplits.emplace_back(makeHiveConnectorSplit(buildFile1->getPath()), 1);
+
+  AssertQueryBuilder(plan)
+      .splits(probeScanNodeId, std::move(probeSplits))
+      .splits(buildScanNodeId, std::move(buildSplits))
+      .executionStrategy(core::ExecutionStrategy::kGrouped)
+      .groupedExecutionLeafNodeIds({probeScanNodeId, buildScanNodeId})
+      .numSplitGroups(2)
+      .numConcurrentSplitGroups(1)
+      .assertResults(makeRowVector(
+          {"p", "b"},
+          {makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 200}),
+           makeFlatVector<int64_t>({10, 20, 30})}));
 }
 
 // Full join where no rows match: all probe and build rows are mismatches.

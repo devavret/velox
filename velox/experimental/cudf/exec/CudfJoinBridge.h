@@ -61,6 +61,9 @@ struct CudfNestedLoopJoinBuildData {
   std::shared_ptr<cudf::table> table;
   /// cudf::table cannot represent the row count of a zero-column table.
   cudf::size_type numRows;
+  /// The split group of the build drivers. exec::kUngroupedGroupId for a build
+  /// that is shared by every split group of the probe side.
+  uint32_t splitGroupId;
 };
 
 /// Hands the hash tables and hash join objects to the hash probe drivers.
