@@ -39,6 +39,16 @@ class FixedPointPlanNodesTest : public testing::Test,
   // way to express those.
   const RowTypePtr schema_{ROW("x", BIGINT())};
 
+  // Reads every column of 'type' from state entry 'entry', by name.
+  static PlanNodePtr readAll(
+      const std::string& id,
+      const std::string& entry,
+      const RowTypePtr& type,
+      bool delta) {
+    return std::make_shared<StateSourceNode>(
+        id, entry, type->names(), delta, type);
+  }
+
   StateDeclarationPtr declaration(const std::string& name = "n") const {
     return std::make_shared<VectorStateDeclaration>(
         name, schema_, /*initialPlan=*/nullptr, /*append=*/true);
@@ -47,12 +57,12 @@ class FixedPointPlanNodesTest : public testing::Test,
   PlanNodePtr stateSource(
       const std::string& id = "b",
       const std::string& entry = "n") const {
-    return std::make_shared<StateSourceNode>(
-        id, entry, schema_, /*delta=*/true);
+    return readAll(id, entry, schema_, /*delta=*/true);
   }
 
   PlanNodePtr exchange(const std::string& id, const RowTypePtr& type) const {
-    return std::make_shared<ExchangeNode>(id, type, "Presto");
+    return std::make_shared<ExchangeNode>(
+        id, type, ShuffleOptions{.serdeKind = "Presto"});
   }
 
   PlanNodePtr exchange(const std::string& id) const {
@@ -73,8 +83,9 @@ class FixedPointPlanNodesTest : public testing::Test,
         /*replicateNullsAndAny=*/false,
         std::make_shared<GatherPartitionFunctionSpec>(),
         type,
-        "Presto",
-        std::string(TransportKind::kInMemory),
+        ShuffleOptions{
+            .transportKind = std::string(TransportKind::kInMemory),
+            .serdeKind = "Presto"},
         source);
   }
 
@@ -140,8 +151,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
 
   // A single body that reads the output entry -- the minimal valid body, reused
   // as the valid baseline that each case mutates one field of.
-  auto body =
-      std::make_shared<StateSourceNode>("b", "n", vectorSchema, /*delta=*/true);
+  auto body = readAll("b", "n", vectorSchema, /*delta=*/true);
   auto vectorN = [&] {
     return std::make_shared<VectorStateDeclaration>(
         "n", vectorSchema, /*initialPlan=*/nullptr, /*append=*/true);
@@ -197,8 +207,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
       "duplicate state declaration name");
 
   // A StateSource must reference a declared vector entry.
-  auto typoBody = std::make_shared<StateSourceNode>(
-      "b", "typo", vectorSchema, /*delta=*/true);
+  auto typoBody = readAll("b", "typo", vectorSchema, /*delta=*/true);
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
@@ -208,6 +217,33 @@ TEST_F(FixedPointPlanNodesTest, validation) {
               .maxIterations = 5, .errorWhenMaxIterationReached = false},
           "n"),
       "StateSource references no declared vector state entry");
+
+  // A StateSource names one existing state column, of the output column's
+  // type, per output column.
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<StateSourceNode>(
+          "b",
+          "n",
+          std::vector<std::string>{"x", "y"},
+          /*delta=*/true,
+          vectorSchema),
+      "StateSource must name one state column per output column: n");
+  const auto readingColumn = [&](std::string_view column, const TypePtr& type) {
+    return fixedPoint(
+        {std::make_shared<StateSourceNode>(
+            "b",
+            "n",
+            std::vector<std::string>{std::string(column)},
+            /*delta=*/true,
+            ROW("y", type))},
+        noConvergence());
+  };
+  VELOX_ASSERT_USER_THROW(
+      readingColumn("missing", BIGINT()),
+      "StateSource reads a column its state entry lacks: n.missing");
+  VELOX_ASSERT_USER_THROW(
+      readingColumn("x", VARCHAR()),
+      "StateSource output column type must match its state column: n.x");
 
   // errorWhenMaxIterationReached requires a convergence plan (a null plan never
   // converges, so it would always fail).
@@ -222,8 +258,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
       "errorWhenMaxIterationReached requires a convergence criterion");
 
   // A convergence plan must emit exactly one BOOLEAN column.
-  auto nonBoolConvergence = std::make_shared<StateSourceNode>(
-      "c", "n", vectorSchema, /*delta=*/false);
+  auto nonBoolConvergence = readAll("c", "n", vectorSchema, /*delta=*/false);
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
@@ -234,8 +269,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
       "convergence plan output column must be BOOLEAN");
 
   auto twoColSchema = ROW({"a", "b"}, BOOLEAN());
-  auto twoColConvergence = std::make_shared<StateSourceNode>(
-      "c", "flags", twoColSchema, /*delta=*/false);
+  auto twoColConvergence = readAll("c", "flags", twoColSchema, /*delta=*/false);
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
@@ -260,8 +294,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
         "h",
         std::vector<std::string>{probeKey},
         joinOutput,
-        std::make_shared<StateSourceNode>(
-            "s", "probe", probeSchema, /*delta=*/true));
+        readAll("s", "probe", probeSchema, /*delta=*/true));
     return std::make_shared<FixedPointNode>(
         "fp",
         std::vector<StateDeclarationPtr>{
@@ -301,8 +334,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
       "h",
       std::vector<std::string>{"k"},
       ROW({"k", "v"}, {VARCHAR(), BIGINT()}),
-      std::make_shared<StateSourceNode>(
-          "s", "probe", varcharProbe, /*delta=*/true));
+      readAll("s", "probe", varcharProbe, /*delta=*/true));
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
@@ -345,8 +377,7 @@ TEST_F(FixedPointPlanNodesTest, validation) {
 
   // An initial plan must not read state -- it runs in Phase 1 before state
   // exists.
-  auto stateReadingInitial =
-      std::make_shared<StateSourceNode>("s", "n", vectorSchema, /*delta=*/true);
+  auto stateReadingInitial = readAll("s", "n", vectorSchema, /*delta=*/true);
   VELOX_ASSERT_USER_THROW(
       std::make_shared<FixedPointNode>(
           "fp",
@@ -411,25 +442,45 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
         source);
   };
   auto broadcastOut = [&](const std::string& id, const PlanNodePtr& source) {
-    return PartitionedOutputNode::broadcast(id, 1, schema, "Presto", source);
+    return PartitionedOutputNode::broadcast(
+        id, 1, schema, ShuffleOptions{.serdeKind = "Presto"}, source);
   };
 
   // A two-plan chain shuffling across two workers is the valid baseline each
-  // case below mutates, and it is what numWorkers()/requiresSplits() report.
+  // case below mutates, and it is what numWorkers()/readsPeers() report.  Its
+  // plans read no split source, so it takes no splits.
   {
     auto node = fixedPoint(
         {shuffleOut("p", stateSource(), 2, schema), exchange("e", schema)},
         noConvergence());
     EXPECT_EQ(node->numWorkers(), 2);
-    EXPECT_TRUE(node->requiresSplits());
+    EXPECT_TRUE(node->readsPeers());
+    EXPECT_FALSE(node->requiresSplits());
     EXPECT_FALSE(node->requiresSingleWorker());
   }
 
-  // A non-shuffling body is one worker and needs no peer splits.
+  // A non-shuffling body is one worker and reads no peers.
   {
     auto node = fixedPoint({stateSource()}, noConvergence());
     EXPECT_EQ(node->numWorkers(), 1);
+    EXPECT_FALSE(node->readsPeers());
     EXPECT_FALSE(node->requiresSplits());
+    EXPECT_FALSE(node->requiresSingleWorker());
+  }
+
+  // An initial plan that reads an Exchange takes splits, though the body reads
+  // no peers.
+  {
+    auto node = std::make_shared<FixedPointNode>(
+        "fp",
+        std::vector<StateDeclarationPtr>{
+            std::make_shared<VectorStateDeclaration>(
+                "n", schema_, exchange("init"), /*append=*/true)},
+        std::vector<PlanNodePtr>{stateSource()},
+        noConvergence(),
+        "n");
+    EXPECT_TRUE(node->requiresSplits());
+    EXPECT_FALSE(node->readsPeers());
     EXPECT_FALSE(node->requiresSingleWorker());
   }
 
@@ -437,7 +488,8 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
   // which writes every worker's state only when there is one.
   {
     auto gather = [&](const std::string& id, const PlanNodePtr& source) {
-      return PartitionedOutputNode::single(id, schema, "Presto", source);
+      return PartitionedOutputNode::single(
+          id, schema, ShuffleOptions{.serdeKind = "Presto"}, source);
     };
     auto node = fixedPoint(
         {gather("p", stateSource()), exchange("e")}, noConvergence());
@@ -562,7 +614,10 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
             MultiStagePlan({
                 {.id = 1,
                  .plan = PartitionedOutputNode::single(
-                     "g1", schema, "Presto", stateSource("b1"))},
+                     "g1",
+                     schema,
+                     ShuffleOptions{.serdeKind = "Presto"},
+                     stateSource("b1"))},
                 {.id = 2,
                  .type = StageType::kSingle,
                  .plan = (beside("lp", stateSource(), nested)),
@@ -587,7 +642,10 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
           MultiStagePlan({
               {.id = 1,
                .plan = (PartitionedOutputNode::single(
-                   "g", schema, "Presto", stateSource("b0")))},
+                   "g",
+                   schema,
+                   ShuffleOptions{.serdeKind = "Presto"},
+                   stateSource("b0")))},
               {.id = 2,
                .type = StageType::kSingle,
                .plan = (broadcastOut(
@@ -621,7 +679,10 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
         MultiStagePlan({
             {.id = 1,
              .plan = (PartitionedOutputNode::single(
-                 "g", schema, "Presto", stateSource("b0")))},
+                 "g",
+                 schema,
+                 ShuffleOptions{.serdeKind = "Presto"},
+                 stateSource("b0")))},
             {.id = 2,
              .type = StageType::kSingle,
              .plan = (broadcastOut("bo", exchange("ge"))),
@@ -641,13 +702,12 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
     auto convergenceSchema = ROW("c", BOOLEAN());
     auto convergence = ConvergenceConfig::globalVerdict(
         {shuffleOut(
-             "cp",
-             std::make_shared<StateSourceNode>(
-                 "cs", "n", schema, /*delta=*/false),
-             3,
-             schema),
+             "cp", readAll("cs", "n", schema, /*delta=*/false), 3, schema),
          PartitionedOutputNode::single(
-             "cg", schema, "Presto", exchange("ce", schema))},
+             "cg",
+             schema,
+             ShuffleOptions{.serdeKind = "Presto"},
+             exchange("ce", schema))},
         verdict("cv", exchange("cx", schema)),
         5);
     VELOX_ASSERT_USER_THROW(
@@ -661,8 +721,7 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
   // Workers that each decide after a convergence shuffle could disagree, so
   // the verdict runs on every worker over its own state, or on worker 0 alone.
   {
-    auto convergenceSource =
-        std::make_shared<StateSourceNode>("cs", "n", schema, /*delta=*/false);
+    auto convergenceSource = readAll("cs", "n", schema, /*delta=*/false);
     auto decideOnEach = [&](const PlanNodePtr& producer,
                             StageType rootType,
                             std::optional<int32_t> numPartitions) {
@@ -697,8 +756,7 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
   // 0's own state, starting with a StateSourceNode, and the body must shuffle,
   // which keeps the workers in step.
   {
-    auto convergenceSource =
-        std::make_shared<StateSourceNode>("cs", "n", schema, /*delta=*/false);
+    auto convergenceSource = readAll("cs", "n", schema, /*delta=*/false);
     VELOX_ASSERT_USER_THROW(
         fixedPoint(
             {stateSource()},
@@ -727,14 +785,16 @@ TEST_F(FixedPointPlanNodesTest, fragmentValidation) {
             {shuffleOut("p", stateSource(), 2, schema), exchange("e", schema)},
             ConvergenceConfig::globalVerdict(
                 {PartitionedOutputNode::single(
-                    "cg", schema, "Presto", convergenceSource)},
+                    "cg",
+                    schema,
+                    ShuffleOptions{.serdeKind = "Presto"},
+                    convergenceSource)},
                 verdict(
                     "cv",
                     beside(
                         "cb",
                         exchange("ce", schema),
-                        std::make_shared<StateSourceNode>(
-                            "cs2", "n", schema, /*delta=*/false))),
+                        readAll("cs2", "n", schema, /*delta=*/false))),
                 5)),
         "a convergence plan that reads state must run on every worker");
 
@@ -796,7 +856,10 @@ TEST_F(FixedPointPlanNodesTest, sizeStagesToShuffles) {
     const auto stages = FixedPointNode::sizeStagesToShuffles({
         {.id = 1,
          .plan = PartitionedOutputNode::single(
-             "p", schema_, "Presto", stateSource())},
+             "p",
+             schema_,
+             ShuffleOptions{.serdeKind = "Presto"},
+             stateSource())},
         reader(2, "e", 1),
     });
     EXPECT_EQ(
@@ -811,7 +874,11 @@ TEST_F(FixedPointPlanNodesTest, sizeStagesToShuffles) {
     const auto stages = FixedPointNode::sizeStagesToShuffles({
         {.id = 1,
          .plan = PartitionedOutputNode::broadcast(
-             "p", 1, schema_, "Presto", stateSource())},
+             "p",
+             1,
+             schema_,
+             ShuffleOptions{.serdeKind = "Presto"},
+             stateSource())},
         reader(2, "e", 1),
     });
     EXPECT_EQ(
@@ -846,7 +913,8 @@ TEST_F(FixedPointPlanNodesTest, deltaEmptyValidation) {
   VELOX_ASSERT_USER_THROW(
       fixedPoint(
           {shuffleOut("p", stateSource("b")),
-           std::make_shared<ExchangeNode>("e", schema, "Presto")},
+           std::make_shared<ExchangeNode>(
+               "e", schema, ShuffleOptions{.serdeKind = "Presto"})},
           ConvergenceConfig::whenDeltaEmpty(10)),
       "non-shuffling fixed point");
 
@@ -857,11 +925,9 @@ TEST_F(FixedPointPlanNodesTest, deltaEmptyValidation) {
       std::vector<StateDeclarationPtr>{std::make_shared<VectorStateDeclaration>(
           "m", schema, /*initialPlan=*/nullptr, /*append=*/true)},
       std::vector<PlanNodePtr>{
-          shuffleOut(
-              "ip",
-              std::make_shared<StateSourceNode>(
-                  "is", "m", schema, /*delta=*/true)),
-          std::make_shared<ExchangeNode>("ie", schema, "Presto")},
+          shuffleOut("ip", readAll("is", "m", schema, /*delta=*/true)),
+          std::make_shared<ExchangeNode>(
+              "ie", schema, ShuffleOptions{.serdeKind = "Presto"})},
       ConvergenceConfig{
           .maxIterations = 5, .errorWhenMaxIterationReached = false},
       "m");
@@ -876,15 +942,14 @@ TEST_F(FixedPointPlanNodesTest, deltaEmptyValidation) {
       "non-shuffling fixed point");
 }
 
-// A nested fixed point runs on the peers the enclosing loop was assigned, so
+// A nested fixed point runs on the enclosing loop's workers, so
 // the enclosing loop has to know it shuffles: it must report the same width and
-// ask the coordinator for splits, or the nested exchanges wait on peers nobody
-// named.
+// read its peers, or the nested exchanges wait on peers that never run.
 TEST_F(FixedPointPlanNodesTest, nestedWorkerPropagation) {
   auto schema = schema_;
 
   // The enclosing loop does not shuffle itself, but adopts the nested width and
-  // the nested split requirement.
+  // reads its peers.
   {
     auto outer = std::make_shared<FixedPointNode>(
         "fp",
@@ -894,7 +959,35 @@ TEST_F(FixedPointPlanNodesTest, nestedWorkerPropagation) {
         noConvergence(),
         "n");
     EXPECT_EQ(outer->numWorkers(), 2);
-    EXPECT_TRUE(outer->requiresSplits());
+    EXPECT_TRUE(outer->readsPeers());
+    EXPECT_FALSE(outer->requiresSplits());
+    // The body's stage runs on every worker, and so does the loop nested in it.
+    EXPECT_EQ(outer->numWorkersAt({}, 2), 2);
+    EXPECT_EQ(outer->numWorkersAt({"in"}, 2), 2);
+    VELOX_ASSERT_USER_THROW(
+        outer->numWorkersAt({"g"}, 2), "No fixed point g nested in fp");
+  }
+
+  // A loop nested in a stage that runs on worker 0 runs on worker 0 alone,
+  // though the loop enclosing it runs on three.
+  {
+    auto nested = std::make_shared<FixedPointNode>(
+        "in",
+        std::vector<StateDeclarationPtr>{declaration("m")},
+        std::vector<PlanNodePtr>{stateSource("is", "m")},
+        noConvergence(),
+        "m");
+    auto outer = fixedPoint(
+        {PartitionedOutputNode::single(
+             "p0",
+             schema,
+             ShuffleOptions{.serdeKind = "Presto"},
+             stateSource()),
+         shuffleOut("p1", beside("g", exchange("e0"), nested), 3),
+         exchange("e1")},
+        noConvergence());
+    EXPECT_EQ(outer->numWorkers(), 3);
+    EXPECT_EQ(outer->numWorkersAt({"in"}, 3), 1);
   }
 
   // A nested loop runs on the workers that run the plan hosting it, so it
@@ -907,7 +1000,8 @@ TEST_F(FixedPointPlanNodesTest, nestedWorkerPropagation) {
               shuffleOut("p", stateSource("b", "n"), 2),
               beside(
                   "g",
-                  std::make_shared<ExchangeNode>("e", schema, "Presto"),
+                  std::make_shared<ExchangeNode>(
+                      "e", schema, ShuffleOptions{.serdeKind = "Presto"}),
                   shufflingFixedPoint("in", 3))},
           noConvergence(),
           "n"),
@@ -920,8 +1014,7 @@ TEST_F(FixedPointPlanNodesTest, nestedWorkerPropagation) {
 TEST_F(FixedPointPlanNodesTest, nestedInConvergence) {
   auto verdictSchema = ROW("converged", BOOLEAN());
   auto verdictSource = [&](const std::string& id, const std::string& entry) {
-    return std::make_shared<StateSourceNode>(
-        id, entry, verdictSchema, /*delta=*/false);
+    return readAll(id, entry, verdictSchema, /*delta=*/false);
   };
   // A loop over its own BOOLEAN entry, shuffling 'numPartitions' ways, so it
   // can sit in a convergence chain whose last plan must emit one BOOLEAN.
@@ -936,8 +1029,9 @@ TEST_F(FixedPointPlanNodesTest, nestedInConvergence) {
         /*replicateNullsAndAny=*/false,
         std::make_shared<GatherPartitionFunctionSpec>(),
         verdictSchema,
-        "Presto",
-        std::string(TransportKind::kInMemory),
+        ShuffleOptions{
+            .transportKind = std::string(TransportKind::kInMemory),
+            .serdeKind = "Presto"},
         verdictSource(id + "s", "v"));
     return std::make_shared<FixedPointNode>(
         id,
@@ -946,7 +1040,10 @@ TEST_F(FixedPointPlanNodesTest, nestedInConvergence) {
                 "v", verdictSchema, /*initialPlan=*/nullptr, /*append=*/true)},
         std::vector<PlanNodePtr>{
             out,
-            std::make_shared<ExchangeNode>(id + "e", verdictSchema, "Presto")},
+            std::make_shared<ExchangeNode>(
+                id + "e",
+                verdictSchema,
+                ShuffleOptions{.serdeKind = "Presto"})},
         noConvergence(),
         "v");
   };
@@ -972,7 +1069,8 @@ TEST_F(FixedPointPlanNodesTest, nestedInConvergence) {
         convergenceHosting(shufflingVerdictLoop("cin", 2)), 10);
     auto outer = withVerdictState({stateSource()}, std::move(convergence));
     EXPECT_EQ(outer->numWorkers(), 2);
-    EXPECT_TRUE(outer->requiresSplits());
+    EXPECT_TRUE(outer->readsPeers());
+    EXPECT_FALSE(outer->requiresSplits());
   }
 
   // A nested loop wider than the body leaves the body's root on fewer workers

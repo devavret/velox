@@ -289,8 +289,8 @@ TEST_F(PhysicalPlanTest, validationChecksRepresentations) {
       std::vector<core::FieldAccessTypedExprPtr>{
           std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "k")},
       std::vector<core::SortOrder>{core::SortOrder(true, false)},
-      "Presto",
-      std::string{core::TransportKind::kUcx});
+      core::ShuffleOptions{
+          .transportKind = std::string{core::TransportKind::kUcx}});
   VELOX_ASSERT_THROW(
       validateCudfPlan(merge, *queryCtx_, Kind::kCudf),
       "requires an explicit Exchange and CudfOrderBy");
@@ -1353,8 +1353,8 @@ TEST_F(PhysicalPlanTest, callerDisablesCpuFallback) {
     auto exchange = std::make_shared<core::ExchangeNode>(
         "exchange",
         ROW("k", BIGINT()),
-        "Presto",
-        std::string{core::TransportKind::kInMemory});
+        core::ShuffleOptions{
+            .transportKind = std::string{core::TransportKind::kInMemory}});
     EXPECT_EQ(rewrite(exchange), exchange);
     VELOX_ASSERT_USER_THROW(
         strictRewrite(exchange),
@@ -1367,8 +1367,8 @@ TEST_F(PhysicalPlanTest, callerDisablesCpuFallback) {
         std::vector<core::FieldAccessTypedExprPtr>{
             std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "k")},
         std::vector<core::SortOrder>{core::kAscNullsLast},
-        "Presto",
-        std::string{core::TransportKind::kInMemory});
+        core::ShuffleOptions{
+            .transportKind = std::string{core::TransportKind::kInMemory}});
     EXPECT_EQ(rewrite(mergeExchange), mergeExchange);
     VELOX_ASSERT_USER_THROW(
         strictRewrite(mergeExchange),
@@ -1398,12 +1398,17 @@ TEST_F(PhysicalPlanTest, callerDisablesCpuFallback) {
 TEST_F(PhysicalPlanTest, httpAndUcxOutputContracts) {
   for (auto transport :
        {core::TransportKind::kInMemory, core::TransportKind::kUcx}) {
-    auto plan = PlanBuilder()
-                    .values({input_})
-                    .partialAggregation({}, {"sum(k)"})
-                    .partitionedOutput(
-                        {}, 1, false, {}, "Presto", std::string{transport})
-                    .planNode();
+    auto plan =
+        PlanBuilder()
+            .values({input_})
+            .partialAggregation({}, {"sum(k)"})
+            .partitionedOutput(
+                {},
+                1,
+                false,
+                {},
+                core::ShuffleOptions{.transportKind = std::string{transport}})
+            .planNode();
     auto physical = rewrite(plan);
     EXPECT_TRUE(physical->is<core::PartitionedOutputNode>());
     EXPECT_EQ(
@@ -1437,10 +1442,13 @@ TEST_F(PhysicalPlanTest, httpAndUcxInputContracts) {
   const auto inputType = ROW("s", BIGINT());
   for (auto transport :
        {core::TransportKind::kInMemory, core::TransportKind::kUcx}) {
-    auto plan = PlanBuilder()
-                    .exchange(inputType, "Presto", std::string{transport})
-                    .finalAggregation({}, {"sum(s)"}, {{BIGINT()}})
-                    .planNode();
+    auto plan =
+        PlanBuilder()
+            .exchange(
+                inputType,
+                core::ShuffleOptions{.transportKind = std::string{transport}})
+            .finalAggregation({}, {"sum(s)"}, {{BIGINT()}})
+            .planNode();
     auto physical = rewrite(plan);
     auto aggregation =
         core::PlanNode::findFirstNode<CudfAggregationNode>(physical.get());
@@ -1459,8 +1467,8 @@ TEST_F(PhysicalPlanTest, ucxMergeRequiresExplicitSort) {
       std::vector<core::FieldAccessTypedExprPtr>{
           std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "s")},
       std::vector<core::SortOrder>{core::SortOrder(true, false)},
-      "Presto",
-      std::string{core::TransportKind::kUcx});
+      core::ShuffleOptions{
+          .transportKind = std::string{core::TransportKind::kUcx}});
   auto physical = rewrite(merge, Kind::kCudf);
   EXPECT_EQ(count(physical, "CudfOrderBy"), 1);
   EXPECT_EQ(physical->sources()[0]->id(), merge->id());

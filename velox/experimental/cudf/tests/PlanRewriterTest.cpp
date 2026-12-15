@@ -1110,8 +1110,8 @@ TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
         std::vector<core::FieldAccessTypedExprPtr>{
             std::make_shared<core::FieldAccessTypedExpr>(fieldType, "s")},
         std::vector<core::SortOrder>{core::kAscNullsLast},
-        "Presto",
-        std::string{core::TransportKind::kUcx});
+        core::ShuffleOptions{
+            .transportKind = std::string{core::TransportKind::kUcx}});
     auto lazy = std::make_shared<core::LazyDereferenceNode>(
         "lazy",
         std::vector<std::string>{"s"},
