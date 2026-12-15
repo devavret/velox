@@ -47,7 +47,7 @@ namespace facebook::velox::cudf_velox {
 CudfRowNumber::CudfRowNumber(
     int32_t operatorId,
     exec::DriverCtx* driverCtx,
-    const std::shared_ptr<const core::RowNumberNode>& planNode)
+    const std::shared_ptr<const CudfRowNumberNode>& planNode)
     : CudfOperatorBase(
           operatorId,
           driverCtx,

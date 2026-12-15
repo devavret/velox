@@ -508,6 +508,7 @@ TEST_F(AdapterOperatorTest, keyedAdaptersDeclareComparisonKeys) {
          source("").nestedLoopJoin(build, "k = u_k", {"v"}).planNode()},
         {{"OrderBy"}, source("").orderBy({"k"}, false).planNode()},
         {{"TopN"}, source("").topN({"k"}, 1, false).planNode()},
+        {{"RowNumber"}, source("").rowNumber({"k"}).planNode()},
         {{"TopNRowNumber"},
          source("").topNRowNumber({"k"}, {"v"}, 1, true).planNode()},
         {{"TopNRowNumber"},

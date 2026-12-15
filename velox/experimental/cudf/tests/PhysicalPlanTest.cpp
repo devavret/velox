@@ -1002,6 +1002,56 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
       "CudfOrderBy plan node is not serializable");
 }
 
+TEST_F(PhysicalPlanTest, constructRowNumberWithoutCpuCounterpart) {
+  auto data = makeRowVector(
+      {"c0", "c1"},
+      {makeFlatVector<int64_t>({1, 2, 1, 3}),
+       makeFlatVector<int64_t>({10, 20, 30, 40})});
+  auto source = std::make_shared<CudfFromVeloxNode>(
+      "upload", PlanBuilder().values({data}).planNode());
+  using Keys = std::vector<core::FieldAccessTypedExprPtr>;
+  const Keys keys{std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")};
+
+  // The output type comes from the source and the row number column name.
+  {
+    auto rowNumber = std::make_shared<CudfRowNumberNode>(
+        "row-number", source, keys, "rn", std::nullopt);
+    EXPECT_TRUE(rowNumber->generateRowNumber());
+    EXPECT_EQ(*rowNumber->outputType(), *ROW({"c0", "c1", "rn"}, BIGINT()));
+    EXPECT_NE(
+        rowNumber->toString(/*detailed=*/true).find("partition by (c0)"),
+        std::string::npos);
+    AssertQueryBuilder(std::make_shared<CudfToVeloxNode>("download", rowNumber))
+        .assertResults(makeRowVector(
+            {"c0", "c1", "rn"},
+            {makeFlatVector<int64_t>({1, 2, 1, 3}),
+             makeFlatVector<int64_t>({10, 20, 30, 40}),
+             makeFlatVector<int64_t>({1, 1, 2, 1})}));
+  }
+
+  // A limit without a row number column keeps the columns of the source.
+  {
+    auto rowNumber = std::make_shared<CudfRowNumberNode>(
+        "row-number", source, keys, std::nullopt, 1);
+    EXPECT_FALSE(rowNumber->generateRowNumber());
+    EXPECT_EQ(*rowNumber->outputType(), *data->rowType());
+    AssertQueryBuilder(std::make_shared<CudfToVeloxNode>("download", rowNumber))
+        .assertResults(makeRowVector(
+            {"c0", "c1"},
+            {makeFlatVector<int64_t>({1, 2, 3}),
+             makeFlatVector<int64_t>({10, 20, 40})}));
+  }
+
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<CudfRowNumberNode>(
+          "row-number", nullptr, keys, "rn", std::nullopt),
+      "CudfRowNumber must have a source");
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<CudfRowNumberNode>(
+          "row-number", source, Keys{nullptr}, "rn", std::nullopt),
+      "CudfRowNumber keys must not be null");
+}
+
 TEST_F(PhysicalPlanTest, constructTopNRowNumberWithoutCpuCounterpart) {
   auto data = makeRowVector(
       {"c0", "c1"},
@@ -1274,17 +1324,20 @@ TEST_F(PhysicalPlanTest, callerDisablesCpuFallback) {
   auto strictRewrite = [&](const core::PlanNodePtr& plan) {
     return rewrite(plan, Kind::kVelox, /*allowCpuFallback=*/false);
   };
-  auto unsupported = PlanBuilder().values({input_}).rowNumber({}).planNode();
-  EXPECT_TRUE(rewrite(unsupported)->is<core::RowNumberNode>());
+  auto unsupported = PlanBuilder()
+                         .values({input_})
+                         .expand({{"k", "0 AS gid"}, {"k", "1"}})
+                         .planNode();
+  EXPECT_TRUE(rewrite(unsupported)->is<core::ExpandNode>());
   VELOX_ASSERT_USER_THROW(
       strictRewrite(unsupported),
-      "CPU fallback is disabled for unsupported plan node RowNumber (1)");
+      "CPU fallback is disabled for unsupported plan node Expand (1)");
 
   // The query config is not consulted.
   queryCtx_ = core::QueryCtx::create(
       executor_.get(),
       core::QueryConfig({{CudfConfig::kCudfAllowCpuFallback, "false"}}));
-  EXPECT_TRUE(rewrite(unsupported)->is<core::RowNumberNode>());
+  EXPECT_TRUE(rewrite(unsupported)->is<core::ExpandNode>());
 
   auto partition = PlanBuilder().values({input_}).localPartition({}).planNode();
   auto scaled = core::LocalPartitionNode::Builder(

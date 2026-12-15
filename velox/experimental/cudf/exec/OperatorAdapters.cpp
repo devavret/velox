@@ -22,7 +22,6 @@
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
-#include "velox/experimental/cudf/exec/CudfRowNumber.h"
 #include "velox/experimental/cudf/exec/GpuPlacement.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
@@ -1365,23 +1364,24 @@ class RowNumberAdapter : public OperatorAdapter {
   bool canRunOnGPU(
       const exec::Operator* /*op*/,
       const core::PlanNodePtr& planNode,
-      exec::DriverCtx* /*ctx*/) const override {
+      exec::DriverCtx* ctx) const override {
     auto node = std::dynamic_pointer_cast<const core::RowNumberNode>(planNode);
     if (!node) {
       return false;
     }
-    // cuDF would compare the raw values of custom-comparison types.
-    for (const auto& key : node->partitionKeys()) {
-      if (containsCustomComparison(key->type())) {
-        LOG_FALLBACK(
-            "RowNumber: PARTITION BY key {} uses custom comparison type {}, PlanNode id: {}",
-            key->name(),
-            key->type()->toString(),
-            planNode->id());
-        return false;
-      }
+    if (!planNodeCanRunOnGpu(planNode, *ctx->task->queryCtx())) {
+      return false;
     }
     return true;
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys(
+      const core::PlanNodePtr& planNode) const override {
+    auto node = std::dynamic_pointer_cast<const core::RowNumberNode>(planNode);
+    if (!node) {
+      return {};
+    }
+    return toComparisonKeys(node->partitionKeys(), {});
   }
 
   bool acceptsGpuInput() const override {
@@ -1397,9 +1397,8 @@ class RowNumberAdapter : public OperatorAdapter {
       const core::PlanNodePtr& planNode,
       exec::DriverCtx* ctx,
       int32_t operatorId) const override {
-    auto node = std::dynamic_pointer_cast<const core::RowNumberNode>(planNode);
     std::vector<std::unique_ptr<exec::Operator>> result;
-    result.push_back(std::make_unique<CudfRowNumber>(operatorId, ctx, node));
+    result.push_back(createLoweredOperator(planNode, ctx, operatorId));
     return result;
   }
 };

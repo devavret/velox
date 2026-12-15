@@ -570,6 +570,56 @@ class CudfTopNRowNumberNode : public CudfUnaryPlanNode {
   const bool generateRowNumber_;
 };
 
+/// Numbers the rows of each partition in input order and, with a limit, keeps
+/// only the first 'limit' rows of each partition.
+class CudfRowNumberNode : public CudfUnaryPlanNode {
+ public:
+  /// Takes the output type from 'source': its columns, followed by a BIGINT
+  /// column named 'rowNumberColumnName' if that is set. Throws if 'source'
+  /// or a partition key is null.
+  ///
+  /// @param partitionKeys Columns of 'source'. May be empty, which numbers
+  /// all rows as one partition.
+  /// @param limit Largest row number to keep in each partition, if set.
+  CudfRowNumberNode(
+      const core::PlanNodeId& id,
+      core::PlanNodePtr source,
+      std::vector<core::FieldAccessTypedExprPtr> partitionKeys,
+      const std::optional<std::string>& rowNumberColumnName,
+      std::optional<int32_t> limit);
+
+  core::PlanNodePtr withSources(
+      std::vector<core::PlanNodePtr> sources) const override {
+    return copyWithSources<CudfRowNumberNode>(std::move(sources));
+  }
+
+  std::string_view name() const override {
+    return "CudfRowNumber";
+  }
+
+  std::vector<core::TypedExprPtr> comparisonKeys() const override;
+
+  const std::vector<core::FieldAccessTypedExprPtr>& partitionKeys() const {
+    return partitionKeys_;
+  }
+
+  std::optional<int32_t> limit() const {
+    return limit_;
+  }
+
+  /// Returns true if the output has a row number column after the columns of
+  /// the source.
+  bool generateRowNumber() const {
+    return outputType()->size() > sources()[0]->outputType()->size();
+  }
+
+ private:
+  void addDetails(std::stringstream& stream) const override;
+
+  const std::vector<core::FieldAccessTypedExprPtr> partitionKeys_;
+  const std::optional<int32_t> limit_;
+};
+
 /// The core base preserves LocalPlanner's source pipelines and Task queues.
 /// A boundary-only adapter supplies CudfLocalMerge until core has a factory
 /// hook. Final: LocalPlanner matches the core base class before it asks a

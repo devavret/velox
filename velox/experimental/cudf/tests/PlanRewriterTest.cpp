@@ -167,6 +167,10 @@ class PlanRewriterTest
          {values().topNRowNumber({"c0"}, {"c1"}, 1, true).planNode(),
           "CudfTopNRowNumber",
           "CudfTopNRowNumber"}},
+        {"RowNumber",
+         {values().rowNumber({"c0"}).planNode(),
+          "CudfRowNumber",
+          "CudfRowNumber"}},
         {"TopNRank",
          {values().topNRank("rank", {"c0"}, {"c1"}, 1, true).planNode(),
           "CudfTopNRowNumber",
@@ -476,10 +480,6 @@ TEST_F(PlanRewriterTest, everyAdapterHasPhysicalPlanCoverage) {
       "PartitionedOutput",
       "UcxExchange",
       "UcxPartitionedOutput"};
-  // TODO: Add CudfRowNumberNode. Until then the rewriter keeps a RowNumber on
-  // the CPU.
-  const std::unordered_set<std::string> adaptersWithoutCudfPlanNode{
-      "RowNumber"};
   registerAllOperatorAdapters();
   for (const auto& adapter :
        OperatorAdapterRegistry::getInstance().getAdapters()) {
@@ -487,9 +487,6 @@ TEST_F(PlanRewriterTest, everyAdapterHasPhysicalPlanCoverage) {
     if (adapter->keepOperator()) {
       EXPECT_TRUE(keptOperators.contains(adapter->name()))
           << "Add explicit plan-boundary coverage for this kept adapter";
-      continue;
-    }
-    if (adaptersWithoutCudfPlanNode.contains(adapter->name())) {
       continue;
     }
     auto it = cases.find(adapter->name());
@@ -905,6 +902,7 @@ TEST_F(PlanRewriterTest, customComparisonKeysStayOnCpu) {
         source("").nestedLoopJoin(build, "k = u_k", {"v"}).planNode(),
         source("").orderBy({"k"}, false).planNode(),
         source("").topN({"k"}, 1, false).planNode(),
+        source("").rowNumber({"k"}).planNode(),
         source("").topNRowNumber({"k"}, {"v"}, 1, true).planNode(),
         source("").topNRowNumber({"v"}, {"k"}, 1, true).planNode(),
         source("").markDistinct("m", {"k"}).planNode(),
@@ -1184,12 +1182,6 @@ TEST_F(PlanRewriterTest, partitionedOutputPreservesRewrittenChildren) {
 }
 
 TEST_F(PlanRewriterTest, cpuFallbackPreservesGpuRegions) {
-  auto rowNumber = PlanBuilder()
-                       .values({input_})
-                       .project({"c0", "c1 + 1 AS c1"})
-                       .rowNumber({"c0"})
-                       .project({"c0", "c1", "row_number"})
-                       .planNode();
   auto arrays = makeRowVector(
       {"c0", "a"},
       {makeFlatVector<int64_t>({1, 2, 3}),
@@ -1206,7 +1198,7 @@ TEST_F(PlanRewriterTest, cpuFallbackPreservesGpuRegions) {
                     .expand({{"c0", "c1", "0 AS gid"}, {"c0", "NULL", "1"}})
                     .project({"c0", "c1", "gid"})
                     .planNode();
-  for (const auto& plan : {rowNumber, unnest, expand}) {
+  for (const auto& plan : {unnest, expand}) {
     auto physical = rewriteToCudfPlan(plan, queryCtx_);
     ASSERT_TRUE(physical->is<CudfToVeloxNode>());
     auto project = physical->sources()[0];
@@ -1215,8 +1207,7 @@ TEST_F(PlanRewriterTest, cpuFallbackPreservesGpuRegions) {
     ASSERT_TRUE(upload->is<CudfFromVeloxNode>());
     auto cpuNode = upload->sources()[0];
     ASSERT_TRUE(
-        cpuNode->is<core::RowNumberNode>() || cpuNode->is<core::UnnestNode>() ||
-        cpuNode->is<core::ExpandNode>());
+        cpuNode->is<core::UnnestNode>() || cpuNode->is<core::ExpandNode>());
     ASSERT_TRUE(cpuNode->sources()[0]->is<CudfToVeloxNode>());
     ASSERT_TRUE(
         cpuNode->sources()[0]->sources()[0]->is<CudfFilterProjectNode>());

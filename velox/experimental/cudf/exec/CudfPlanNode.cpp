@@ -353,6 +353,10 @@ std::vector<core::TypedExprPtr> CudfTopNRowNumberNode::comparisonKeys() const {
   return toComparisonKeys(partitionKeys_, sortingKeys_);
 }
 
+std::vector<core::TypedExprPtr> CudfRowNumberNode::comparisonKeys() const {
+  return toComparisonKeys(partitionKeys_, {});
+}
+
 std::vector<core::TypedExprPtr> CudfMarkDistinctNode::comparisonKeys() const {
   return toComparisonKeys(distinctKeys_, {});
 }
@@ -487,6 +491,20 @@ void CudfTopNRowNumberNode::addDetails(std::stringstream& stream) const {
   stream << ") limit " << limit_;
   if (generateRowNumber_) {
     stream << " with row number";
+  }
+}
+
+void CudfRowNumberNode::addDetails(std::stringstream& stream) const {
+  if (!partitionKeys_.empty()) {
+    stream << "partition by (";
+    addKeys(stream, partitionKeys_);
+    stream << ")";
+  }
+  if (limit_.has_value()) {
+    if (!partitionKeys_.empty()) {
+      stream << " ";
+    }
+    stream << "limit " << limit_.value();
   }
 }
 
@@ -739,6 +757,40 @@ CudfOrderByNode::CudfOrderByNode(
       sortingOrders_(std::move(sortingOrders)),
       isPartial_(isPartial) {
   checkSortingKeys("CudfOrderBy", sortingKeys_, sortingOrders_);
+}
+
+namespace {
+
+// Returns the columns of 'source', followed by a BIGINT column named
+// 'rowNumberColumnName' if that is set.
+RowTypePtr rowNumberOutputType(
+    const core::PlanNodePtr& source,
+    const std::optional<std::string>& rowNumberColumnName) {
+  VELOX_USER_CHECK_NOT_NULL(source, "CudfRowNumber must have a source");
+  if (!rowNumberColumnName.has_value()) {
+    return source->outputType();
+  }
+  return source->outputType()->unionWith(
+      std::vector<std::string>{rowNumberColumnName.value()}, BIGINT());
+}
+
+} // namespace
+
+CudfRowNumberNode::CudfRowNumberNode(
+    const core::PlanNodeId& id,
+    core::PlanNodePtr source,
+    std::vector<core::FieldAccessTypedExprPtr> partitionKeys,
+    const std::optional<std::string>& rowNumberColumnName,
+    std::optional<int32_t> limit)
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          rowNumberOutputType(source, rowNumberColumnName)),
+      partitionKeys_(std::move(partitionKeys)),
+      limit_(limit) {
+  for (const auto& key : partitionKeys_) {
+    VELOX_USER_CHECK_NOT_NULL(key, "CudfRowNumber keys must not be null");
+  }
 }
 
 CudfLimitNode::CudfLimitNode(

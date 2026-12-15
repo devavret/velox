@@ -28,6 +28,7 @@
 #include "velox/experimental/cudf/exec/CudfPlanNode.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
+#include "velox/experimental/cudf/exec/CudfRowNumber.h"
 #include "velox/experimental/cudf/exec/CudfTopN.h"
 #include "velox/experimental/cudf/exec/CudfTopNRowNumber.h"
 #include "velox/experimental/cudf/exec/CudfWindow.h"
@@ -214,6 +215,26 @@ struct TopNRowNumberDefinition {
         node->sortingOrders(),
         node->limit(),
         node->generateRowNumber());
+  }
+};
+
+struct RowNumberDefinition {
+  using CoreNode = core::RowNumberNode;
+  using CudfNode = CudfRowNumberNode;
+
+  static constexpr auto unsupportedReason = noRule<CoreNode>;
+
+  static std::shared_ptr<const CudfNode> lower(
+      const std::shared_ptr<const CoreNode>& node,
+      core::PlanNodePtr source) {
+    return std::make_shared<CudfNode>(
+        node->id(),
+        std::move(source),
+        node->partitionKeys(),
+        node->generateRowNumber()
+            ? std::make_optional(node->outputType()->names().back())
+            : std::nullopt,
+        node->limit());
   }
 };
 
@@ -622,6 +643,7 @@ const std::vector<Entry>& definitions() {
       unaryNode<OrderByDefinition, CudfOrderBy>(),
       unaryNode<TopNDefinition, CudfTopN>(),
       unaryNode<TopNRowNumberDefinition, CudfTopNRowNumber>(),
+      unaryNode<RowNumberDefinition, CudfRowNumber>(),
       unaryNode<LimitDefinition, CudfLimit>(),
       customUnaryNode<AssignUniqueIdDefinition>(),
       unaryNode<MarkDistinctDefinition, CudfMarkDistinct>(),

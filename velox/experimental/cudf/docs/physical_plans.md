@@ -35,10 +35,11 @@ so an engine that builds its own plan has to call it. It does not validate the
 state layout of an aggregation.
 
 The rewriter preserves supported GPU execution for aggregation, filter/project,
-hash and nested-loop joins, sorting, limits, top-N, top-N row number, window,
-grouping sets, distinct markers, unique IDs, single-row enforcement, and local
-boundaries. GPU scans are recognized through the connector and its cuDF data
-source, which turns down table handles it cannot read; exchanges are
+hash and nested-loop joins, sorting, limits, top-N, row number, top-N row
+number, window, grouping sets, distinct markers, unique IDs, single-row
+enforcement, and local boundaries. GPU scans are recognized through the
+connector and its cuDF data source, which turns down table handles it cannot
+read; exchanges are
 recognized through their explicit transport. Unsupported ordinary operators
 remain CPU operators when `Config::allowCpuFallback` is true, and the rewriter
 logs the reason for each one. When it is false, the rewrite fails on the first
