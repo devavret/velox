@@ -566,9 +566,16 @@ void registerCudf() {
     // These explicit nodes require mechanical replacement until LocalPlanner
     // exposes custom local-boundary construction. This is not optional: the
     // built-in operators cannot consume CudfVectors.
-    exec::DriverAdapter cudfLocalBoundaryAdapter{
-        kCudfLocalBoundaryAdapterName, {}, CudfLocalBoundaryAdapter()};
-    exec::DriverFactory::registerAdapter(cudfLocalBoundaryAdapter);
+    // First in the chain: createDriver() stops at the first adapter that
+    // claims a driver, and one that an application registered earlier must not
+    // keep this one from running. This one never claims a driver.
+    // TODO: Remove this adapter once LocalPlanner creates local exchange
+    // operators from a registered factory:
+    // https://github.com/velox-foundation/velox/issues/21248.
+    exec::DriverFactory::adapters.insert(
+        exec::DriverFactory::adapters.begin(),
+        exec::DriverAdapter{
+            kCudfLocalBoundaryAdapterName, {}, CudfLocalBoundaryAdapter()});
   }
 
   if (CudfConfig::getInstance().astExpressionEnabled) {

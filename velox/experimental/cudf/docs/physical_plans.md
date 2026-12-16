@@ -212,7 +212,12 @@ Core LocalPlanner still owns local-exchange queues and pipeline splitting.
 `CudfLocalPartitionNode` and `CudfLocalMergeNode` preserve that infrastructure.
 A mandatory narrow adapter constructs their GPU operators after driver creation.
 It performs no capability checks or CPU/GPU selection. The general
-operator-adapter registry is not used by this path.
+operator-adapter registry is not used by this path. `registerCudf()` puts this
+adapter ahead of every driver adapter that is already registered, because
+driver creation stops at the first adapter that claims a driver, and the
+built-in local exchange operators cannot read cuDF vectors. An adapter that is
+later inserted ahead of it and claims a driver with a cuDF local exchange
+breaks that plan.
 
 HTTP exchange consumes and produces host vectors. UCX exchange consumes and
 produces cuDF vectors; the rewriter inserts the appropriate conversions.

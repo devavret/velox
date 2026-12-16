@@ -30,6 +30,7 @@
 
 #include <gmock/gmock.h>
 
+#include <atomic>
 #include <future>
 
 namespace facebook::velox::cudf_velox::test {
@@ -578,6 +579,47 @@ TEST_F(PhysicalPlanTest, localMergeSplitsEverySourceWithBoundaryAdapter) {
     }
   }
   EXPECT_EQ(numLocalMerges, 1);
+}
+
+TEST_F(PhysicalPlanTest, boundaryAdapterRunsFirst) {
+  // A driver adapter that claims every driver ends the adapter chain. One
+  // registered before cuDF must not keep the cuDF local exchange operators
+  // from being created.
+  static const std::string kLabel{"claims-every-driver"};
+  static std::atomic_int32_t numClaimed;
+  numClaimed = 0;
+  unregisterCudf();
+  exec::DriverFactory::registerAdapter(
+      {kLabel, {}, [](const exec::DriverFactory&, exec::Driver&) {
+         ++numClaimed;
+         return true;
+       }});
+  SCOPE_EXIT {
+    std::erase_if(exec::DriverFactory::adapters, [](const auto& adapter) {
+      return adapter.label == kLabel;
+    });
+  };
+  registerCudf();
+
+  auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto merge = std::make_shared<CudfLocalMergeNode>(
+      "merge",
+      std::vector<core::PlanNodePtr>{std::make_shared<CudfFromVeloxNode>(
+          "upload", PlanBuilder().values({data}).planNode())},
+      data->rowType(),
+      std::vector<core::FieldAccessTypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")},
+      std::vector<core::SortOrder>{core::kAscNullsLast});
+  std::shared_ptr<exec::Task> task;
+  auto results =
+      AssertQueryBuilder(std::make_shared<CudfToVeloxNode>("download", merge))
+          .copyResults(pool(), task);
+  ::facebook::velox::test::assertEqualVectors(data, results);
+  const auto stats = task->taskStats().operatorStats();
+  EXPECT_EQ(stats.count("CudfLocalMerge"), 1);
+  EXPECT_EQ(stats.count("LocalMerge"), 0);
+  // The adapters after the boundary adapter still run.
+  EXPECT_GT(numClaimed, 0);
 }
 
 TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
