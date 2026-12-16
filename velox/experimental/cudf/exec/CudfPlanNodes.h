@@ -70,7 +70,8 @@ class CudfUnaryPlanNode : public CudfPlanNode {
 /// execution unit.
 class CudfFilterProjectNode : public CudfUnaryPlanNode {
  public:
-  /// 'filter' and 'filterNodeId' are set together, for a node that filters.
+  /// 'filter' and 'filterNodeId' are set together, for a node that filters,
+  /// and 'filter' is a BOOLEAN expression.
   /// 'projectNodeId' is set for a node that projects: 'projections' then has
   /// one expression of the matching type for each column of 'outputType'.
   /// Without it, 'projections' is empty and 'outputType' is the type of
@@ -646,7 +647,7 @@ class CudfLocalMergeNode final : public core::LocalMergeNode {
   }
 
   /// Returns the same merge over 'sources', with the same ID and sorting
-  /// keys.
+  /// keys. Throws unless each source has the type of the source it replaces.
   core::PlanNodePtr withSources(std::vector<core::PlanNodePtr> sources) const;
 };
 
@@ -692,9 +693,9 @@ class CudfLocalPartitionNode final : public core::LocalPartitionNode {
       const core::LocalPartitionNode& node,
       std::vector<core::PlanNodePtr> sources);
 
-  core::PlanNodePtr withSources(std::vector<core::PlanNodePtr> sources) const {
-    return create(*this, std::move(sources));
-  }
+  /// Returns the same partition over 'sources', with the same ID. Throws
+  /// unless each source has the type of the source it replaces.
+  core::PlanNodePtr withSources(std::vector<core::PlanNodePtr> sources) const;
 
  private:
   // Preserve opaque partition specs without retaining a CPU plan node.

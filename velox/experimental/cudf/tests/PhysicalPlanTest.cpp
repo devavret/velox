@@ -673,6 +673,121 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     VELOX_ASSERT_USER_THROW(
         detail::rebuildCustomCudfPlanNode(download, {nullptr}),
         "Rebuilding CudfToVelox (download) must not use a null source");
+
+    // So does withSources() of the nodes that do not derive from the unary
+    // base class, for each of their sources.
+    const auto hostSource = [&](const std::string& name) {
+      return PlanBuilder()
+          .values({makeRowVector({name}, {makeFlatVector<int64_t>({1})})})
+          .planNode();
+    };
+    const auto localPartition = CudfLocalPartitionNode::create(
+        *std::dynamic_pointer_cast<const core::LocalPartitionNode>(
+            PlanBuilder().values({input_}).localPartition({}).planNode()),
+        {source});
+    const auto localMerge = std::make_shared<CudfLocalMergeNode>(
+        "merge",
+        std::vector<core::PlanNodePtr>{source},
+        source->outputType(),
+        Keys{key},
+        Orders{core::kAscNullsLast});
+    const auto hashJoin = std::make_shared<CudfHashJoinNode>(
+        "join",
+        source,
+        source,
+        source->outputType(),
+        core::JoinType::kLeftSemiFilter,
+        /*nullAware=*/false,
+        Keys{key},
+        Keys{key},
+        /*filter=*/nullptr);
+    const auto nestedLoopJoin = std::make_shared<CudfNestedLoopJoinNode>(
+        "nested-loop-join",
+        source,
+        source,
+        source->outputType(),
+        core::JoinType::kInner,
+        /*joinCondition=*/nullptr);
+    const auto upload = std::make_shared<CudfFromVeloxNode>("upload", values());
+    struct Case {
+      // Name and ID of the node, as error messages show them.
+      std::string label;
+      size_t numSources;
+      // A source of the type the node was built over, and one of another type.
+      core::PlanNodePtr same;
+      core::PlanNodePtr other;
+      std::function<core::PlanNodePtr(std::vector<core::PlanNodePtr>)>
+          withSources;
+    };
+    const std::vector<Case> cases{
+        {"CudfFromVelox (upload)",
+         1,
+         hostSource("k"),
+         hostSource("x"),
+         [&](auto sources) { return upload->withSources(std::move(sources)); }},
+        {"CudfToVelox (download)",
+         1,
+         sameType[0],
+         otherType[0],
+         [&](auto sources) {
+           return std::make_shared<CudfToVeloxNode>("download", source)
+               ->withSources(std::move(sources));
+         }},
+        {"CudfHashJoin (join)",
+         2,
+         sameType[0],
+         otherType[0],
+         [&](auto sources) {
+           return hashJoin->withSources(std::move(sources));
+         }},
+        {"CudfNestedLoopJoin (nested-loop-join)",
+         2,
+         sameType[0],
+         otherType[0],
+         [&](auto sources) {
+           return nestedLoopJoin->withSources(std::move(sources));
+         }},
+        {"CudfLocalMerge (merge)",
+         1,
+         sameType[0],
+         otherType[0],
+         [&](auto sources) {
+           return localMerge->withSources(std::move(sources));
+         }},
+        {fmt::format("CudfLocalPartition ({})", localPartition->id()),
+         1,
+         sameType[0],
+         otherType[0],
+         [&](auto sources) {
+           return localPartition->withSources(std::move(sources));
+         }},
+    };
+    for (const auto& testCase : cases) {
+      SCOPED_TRACE(testCase.label);
+      std::vector<core::PlanNodePtr> sources(
+          testCase.numSources, testCase.same);
+      EXPECT_EQ(testCase.withSources(sources)->sources(), sources);
+
+      for (size_t i = 0; i < testCase.numSources; ++i) {
+        auto replaced = sources;
+        replaced[i] = testCase.other;
+        VELOX_ASSERT_USER_THROW(
+            testCase.withSources(replaced),
+            fmt::format(
+                "Rebuilding {} must keep the type of source {}: ROW<k:BIGINT>, new source has ROW<x:BIGINT>",
+                testCase.label,
+                i));
+        replaced[i] = nullptr;
+        VELOX_ASSERT_USER_THROW(
+            testCase.withSources(replaced),
+            fmt::format(
+                "Rebuilding {} must not use a null source", testCase.label));
+      }
+      VELOX_ASSERT_USER_THROW(
+          testCase.withSources({}),
+          fmt::format(
+              "Rebuilding {} must keep its number of sources", testCase.label));
+    }
   }
 
   // The cuDF limit operator would neither take input nor finish with a count
@@ -728,6 +843,9 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
   VELOX_ASSERT_USER_THROW(
       filterProject(oneColumn, "filter", "project", noFilter, {key}),
       "CudfFilterProject filter node ID must come with a filter");
+  VELOX_ASSERT_USER_THROW(
+      filterProject(oneColumn, "filter", {}, key, {}),
+      "CudfFilterProject filter must be BOOLEAN: BIGINT");
   VELOX_ASSERT_USER_THROW(
       filterProject(oneColumn, "filter", {}, filter, {key}),
       "CudfFilterProject projections must come with a project node ID");

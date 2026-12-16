@@ -89,6 +89,35 @@ const RowTypePtr& sortedType(
   return source->outputType();
 }
 
+// Checks the sources that replace those of 'node': as many as it has, none
+// null, each with the type of the source it replaces. The node was built and
+// checked against those types, and replacing its sources repeats none of that.
+void checkReplacementSources(
+    const core::PlanNode& node,
+    const std::vector<core::PlanNodePtr>& sources) {
+  VELOX_USER_CHECK_EQ(
+      sources.size(),
+      node.sources().size(),
+      "Rebuilding {} ({}) must keep its number of sources",
+      node.name(),
+      node.id());
+  for (size_t i = 0; i < sources.size(); ++i) {
+    VELOX_USER_CHECK_NOT_NULL(
+        sources[i],
+        "Rebuilding {} ({}) must not use a null source",
+        node.name(),
+        node.id());
+    VELOX_USER_CHECK(
+        *sources[i]->outputType() == *node.sources()[i]->outputType(),
+        "Rebuilding {} ({}) must keep the type of source {}: {}, new source has {}",
+        node.name(),
+        node.id(),
+        i,
+        node.sources()[i]->outputType()->toString(),
+        sources[i]->outputType()->toString());
+  }
+}
+
 // Writes the names of 'keys' separated by commas.
 void addKeys(
     std::stringstream& stream,
@@ -232,6 +261,12 @@ CudfFilterProjectNode::CudfFilterProjectNode(
   VELOX_USER_CHECK(
       filter_ != nullptr || !filterNodeId_.has_value(),
       "CudfFilterProject filter node ID must come with a filter");
+  if (filter_ != nullptr) {
+    VELOX_USER_CHECK(
+        filter_->type()->isBoolean(),
+        "CudfFilterProject filter must be BOOLEAN: {}",
+        filter_->type()->toString());
+  }
   VELOX_USER_CHECK(
       !lazyDereference_ || projectNodeId_.has_value(),
       "CudfFilterProject lazy dereference must be a projection");
@@ -558,19 +593,19 @@ CudfAggregationNode::CudfAggregationNode(
 
 core::PlanNodePtr CudfFromVeloxNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  VELOX_CHECK_EQ(sources.size(), 1);
+  checkReplacementSources(*this, sources);
   return std::make_shared<CudfFromVeloxNode>(id(), std::move(sources[0]));
 }
 
 core::PlanNodePtr CudfToVeloxNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  VELOX_CHECK_EQ(sources.size(), 1);
+  checkReplacementSources(*this, sources);
   return std::make_shared<CudfToVeloxNode>(id(), std::move(sources[0]));
 }
 
 core::PlanNodePtr CudfHashJoinNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  VELOX_CHECK_EQ(sources.size(), 2);
+  checkReplacementSources(*this, sources);
   auto copy = std::make_shared<CudfHashJoinNode>(*this);
   copy->sources_ = std::move(sources);
   return copy;
@@ -578,7 +613,7 @@ core::PlanNodePtr CudfHashJoinNode::withSources(
 
 core::PlanNodePtr CudfNestedLoopJoinNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  VELOX_CHECK_EQ(sources.size(), 2);
+  checkReplacementSources(*this, sources);
   auto copy = std::make_shared<CudfNestedLoopJoinNode>(*this);
   copy->sources_ = std::move(sources);
   return copy;
@@ -610,11 +645,9 @@ CudfLocalMergeNode::CudfLocalMergeNode(
 
 core::PlanNodePtr CudfLocalMergeNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  VELOX_USER_CHECK(
-      !sources.empty(), "CudfLocalMerge must have at least one source");
-  auto type = sources[0]->outputType();
+  checkReplacementSources(*this, sources);
   return std::make_shared<CudfLocalMergeNode>(
-      id(), std::move(sources), type, sortingKeys(), sortingOrders());
+      id(), std::move(sources), outputType(), sortingKeys(), sortingOrders());
 }
 
 // static
@@ -971,6 +1004,12 @@ std::shared_ptr<const CudfLocalPartitionNode> CudfLocalPartitionNode::create(
       new CudfLocalPartitionNode(*rebuilt));
 }
 
+core::PlanNodePtr CudfLocalPartitionNode::withSources(
+    std::vector<core::PlanNodePtr> sources) const {
+  checkReplacementSources(*this, sources);
+  return create(*this, std::move(sources));
+}
+
 namespace detail {
 
 std::optional<std::string> unsupportedReasonForSession(
@@ -1070,29 +1109,7 @@ core::PlanNodePtr rebuildCustomCudfPlanNode(
   if (sources == node->sources()) {
     return node;
   }
-  // The node was built and checked against the types of its sources, and
-  // rebuilding repeats none of that.
-  VELOX_USER_CHECK_EQ(
-      sources.size(),
-      node->sources().size(),
-      "Rebuilding {} ({}) must keep its number of sources",
-      node->name(),
-      node->id());
-  for (size_t i = 0; i < sources.size(); ++i) {
-    VELOX_USER_CHECK_NOT_NULL(
-        sources[i],
-        "Rebuilding {} ({}) must not use a null source",
-        node->name(),
-        node->id());
-    VELOX_USER_CHECK(
-        *sources[i]->outputType() == *node->sources()[i]->outputType(),
-        "Rebuilding {} ({}) must keep the type of source {}: {}, new source has {}",
-        node->name(),
-        node->id(),
-        i,
-        node->sources()[i]->outputType()->toString(),
-        sources[i]->outputType()->toString());
-  }
+  checkReplacementSources(*node, sources);
   core::PlanNodePtr rebuilt;
   if (auto* physical = dynamic_cast<const CudfPlanNode*>(node.get())) {
     rebuilt = physical->withSources(sources);
