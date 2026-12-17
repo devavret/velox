@@ -152,12 +152,14 @@ class CudfFilterProjectNode : public CudfUnaryPlanNode {
 /// aggregate function declares for its raw input types.
 class CudfAggregationNode : public CudfUnaryPlanNode {
  public:
+  /// The output has the grouping keys followed by one column for each
+  /// aggregate, named by 'aggregateNames', with the type of its call.
   CudfAggregationNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
       core::AggregationNode::Step step,
       std::vector<core::FieldAccessTypedExprPtr> groupingKeys,
+      const std::vector<std::string>& aggregateNames,
       std::vector<core::AggregationNode::Aggregate> aggregates,
       bool ignoreNullKeys);
 
@@ -216,8 +218,10 @@ class CudfHashJoinNode : public CudfPlanNode {
 
   /// 'leftKeys' are columns of 'probeSource' and 'rightKeys' are columns of
   /// 'buildSource': at least one on each side, as many on each side, with
-  /// matching types. Throws if they are not, or if unsupportedReason() has a
-  /// reason for the join.
+  /// matching types. Each column of 'outputType' is a column of exactly one
+  /// source, of a side that 'joinType' keeps, and a semi project join appends
+  /// a BOOLEAN match column. Throws if they are not, or if unsupportedReason()
+  /// has a reason for the join.
   CudfHashJoinNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr probeSource,
@@ -331,12 +335,18 @@ class CudfHashJoinNode : public CudfPlanNode {
 /// and the second is the build side.
 class CudfNestedLoopJoinNode : public CudfPlanNode {
  public:
-  /// Returns why cuDF does not implement a nested loop join of 'joinType', or
-  /// std::nullopt if it does. cuDF implements inner, left, right, full and
-  /// left semi project joins.
-  static std::optional<std::string> unsupportedReason(core::JoinType joinType);
+  /// Returns why cuDF does not implement a nested loop join of 'joinType'
+  /// with this output, or std::nullopt if it does. cuDF implements inner,
+  /// left, right, full and left semi project joins. A left semi project join
+  /// outputs no column of 'buildType'.
+  static std::optional<std::string> unsupportedReason(
+      core::JoinType joinType,
+      const RowTypePtr& buildType,
+      const RowTypePtr& outputType);
 
-  /// Throws if unsupportedReason() has a reason for the join.
+  /// Each column of 'outputType' is a column of exactly one source, and a
+  /// left semi project join appends a BOOLEAN match column. Throws if they
+  /// are not, or if unsupportedReason() has a reason for the join.
   CudfNestedLoopJoinNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr probeSource,
@@ -510,17 +520,18 @@ class CudfTopNRowNumberNode : public CudfUnaryPlanNode {
 
   /// Throws if unsupportedReason() has a reason for the ranking, 'limit' is
   /// not positive, there is no sorting key, or the number of sorting orders
-  /// differs from the number of sorting keys.
+  /// differs from the number of sorting keys. The output has the columns of
+  /// 'source', followed by a BIGINT column named 'rowNumberColumnName' if
+  /// that is set.
   CudfTopNRowNumberNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
       core::TopNRowNumberNode::RankFunction rankFunction,
       std::vector<core::FieldAccessTypedExprPtr> partitionKeys,
       std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
       std::vector<core::SortOrder> sortingOrders,
       int32_t limit,
-      bool generateRowNumber);
+      const std::optional<std::string>& rowNumberColumnName);
 
   core::PlanNodePtr withSources(
       std::vector<core::PlanNodePtr> sources) const override {
@@ -713,7 +724,6 @@ class CudfLimitNode : public CudfUnaryPlanNode {
   CudfLimitNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
       int64_t offset,
       int64_t count,
       bool isPartial);
@@ -757,8 +767,7 @@ class CudfLimitNode : public CudfUnaryPlanNode {
 /// fewer, larger batches.
 class CudfBatchConcatNode : public CudfUnaryPlanNode {
  public:
-  CudfBatchConcatNode(const core::PlanNodeId& id, core::PlanNodePtr source)
-      : CudfUnaryPlanNode(id, source, source->outputType()) {}
+  CudfBatchConcatNode(const core::PlanNodeId& id, core::PlanNodePtr source);
 
   core::PlanNodePtr withSources(
       std::vector<core::PlanNodePtr> sources) const override {
@@ -777,13 +786,13 @@ class CudfBatchConcatNode : public CudfUnaryPlanNode {
 /// 'taskUniqueId' keeps the IDs of different tasks apart.
 class CudfAssignUniqueIdNode : public CudfUnaryPlanNode {
  public:
+  /// The output has the columns of 'source' followed by the BIGINT column of
+  /// IDs, named 'idName'.
   CudfAssignUniqueIdNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
-      int32_t taskUniqueId)
-      : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
-        taskUniqueId_(taskUniqueId) {}
+      const std::string& idName,
+      int32_t taskUniqueId);
 
   core::PlanNodePtr withSources(
       std::vector<core::PlanNodePtr> sources) const override {
@@ -810,13 +819,13 @@ class CudfAssignUniqueIdNode : public CudfUnaryPlanNode {
 /// distinct value of 'distinctKeys'. Has no masks.
 class CudfMarkDistinctNode : public CudfUnaryPlanNode {
  public:
+  /// The output has the columns of 'source' followed by the BOOLEAN marker
+  /// column, named 'markerName'.
   CudfMarkDistinctNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
-      std::vector<core::FieldAccessTypedExprPtr> distinctKeys)
-      : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
-        distinctKeys_(std::move(distinctKeys)) {}
+      const std::string& markerName,
+      std::vector<core::FieldAccessTypedExprPtr> distinctKeys);
 
   core::PlanNodePtr withSources(
       std::vector<core::PlanNodePtr> sources) const override {
@@ -845,9 +854,7 @@ class CudfEnforceSingleRowNode : public CudfUnaryPlanNode {
  public:
   CudfEnforceSingleRowNode(
       const core::PlanNodeId& id,
-      core::PlanNodePtr source,
-      RowTypePtr outputType)
-      : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)) {}
+      core::PlanNodePtr source);
 
   core::PlanNodePtr withSources(
       std::vector<core::PlanNodePtr> sources) const override {
@@ -870,19 +877,17 @@ class CudfEnforceSingleRowNode : public CudfUnaryPlanNode {
 /// column that tells the copies apart.
 class CudfGroupIdNode : public CudfUnaryPlanNode {
  public:
+  /// The output has the output columns of 'groupingKeyInfos', then
+  /// 'aggregationInputs', then the BIGINT group ID column, named
+  /// 'groupIdName'.
   CudfGroupIdNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
       std::vector<std::vector<std::string>> groupingSets,
       std::vector<core::GroupIdNode::GroupingKeyInfo> groupingKeyInfos,
       std::vector<core::FieldAccessTypedExprPtr> aggregationInputs,
-      int32_t numGroupingKeys)
-      : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
-        groupingSets_(std::move(groupingSets)),
-        groupingKeyInfos_(std::move(groupingKeyInfos)),
-        aggregationInputs_(std::move(aggregationInputs)),
-        numGroupingKeys_(numGroupingKeys) {}
+      const std::string& groupIdName,
+      int32_t numGroupingKeys);
 
   core::PlanNodePtr withSources(
       std::vector<core::PlanNodePtr> sources) const override {
@@ -923,14 +928,16 @@ class CudfGroupIdNode : public CudfUnaryPlanNode {
 /// is already sorted on the partition keys and then the sorting keys.
 class CudfWindowNode : public CudfUnaryPlanNode {
  public:
-  /// Throws if unsupportedReason() has a reason for the window.
+  /// The output has the columns of 'source' followed by one column for each
+  /// window function, named by 'windowColumnNames', with the type of its
+  /// call. Throws if unsupportedReason() has a reason for the window.
   CudfWindowNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
       std::vector<core::FieldAccessTypedExprPtr> partitionKeys,
       std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
       std::vector<core::SortOrder> sortingOrders,
+      const std::vector<std::string>& windowColumnNames,
       std::vector<core::WindowNode::Function> windowFunctions,
       bool inputsSorted);
 

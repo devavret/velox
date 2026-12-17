@@ -346,8 +346,12 @@ TEST_F(PhysicalPlanTest, validationChecksSessionSettings) {
     using Keys = std::vector<core::FieldAccessTypedExprPtr>;
     auto generator = std::make_shared<core::PlanNodeIdGenerator>();
     auto probe = PlanBuilder(generator).values({data}).planNode();
-    auto build = PlanBuilder(generator).values({input_}).planNode();
+    auto build =
+        PlanBuilder(generator)
+            .values({makeRowVector({"u"}, {makeFlatVector<int64_t>({1})})})
+            .planNode();
     auto key = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "k");
+    auto buildKey = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "u");
     auto join = std::make_shared<CudfHashJoinNode>(
         "join",
         std::make_shared<CudfFromVeloxNode>("probe-upload", probe),
@@ -356,7 +360,7 @@ TEST_F(PhysicalPlanTest, validationChecksSessionSettings) {
         core::JoinType::kInner,
         /*nullAware=*/false,
         Keys{key},
-        Keys{key},
+        Keys{buildKey},
         std::make_shared<core::CastTypedExpr>(
             BOOLEAN(),
             std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "s"),
@@ -396,9 +400,9 @@ TEST_F(PhysicalPlanTest, validationChecksSessionSettings) {
     auto aggregation = std::make_shared<CudfAggregationNode>(
         "aggregation",
         std::make_shared<CudfFromVeloxNode>("upload", values()),
-        ROW("v", DOUBLE()),
         core::AggregationNode::Step::kSingle,
         std::vector<core::FieldAccessTypedExprPtr>{},
+        std::vector<std::string>{"v"},
         std::vector<core::AggregationNode::Aggregate>{variance},
         /*ignoreNullKeys=*/false);
     VELOX_ASSERT_USER_THROW(
@@ -465,7 +469,7 @@ TEST_F(PhysicalPlanTest, subclassOfBuiltInNodeNeedsItsOwnTranslator) {
   };
   auto upload = std::make_shared<CudfFromVeloxNode>("upload", values());
   auto limit = std::make_shared<CustomLimitNode>(
-      "limit", upload, upload->outputType(), 0, 1, /*isPartial=*/false);
+      "limit", upload, 0, 1, /*isPartial=*/false);
   auto plan = std::make_shared<CudfToVeloxNode>("download", limit);
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(plan).queryCtx(queryCtx_).copyResults(pool()),
@@ -536,9 +540,9 @@ TEST_F(PhysicalPlanTest, aggregationConstructsWithoutCpuPlan) {
   auto aggregation = std::make_shared<CudfAggregationNode>(
       "aggregation",
       source,
-      ROW("s", BIGINT()),
       core::AggregationNode::Step::kSingle,
       std::vector<core::FieldAccessTypedExprPtr>{},
+      std::vector<std::string>{"s"},
       std::vector<core::AggregationNode::Aggregate>{sum},
       /*ignoreNullKeys=*/false);
   auto plan = std::make_shared<CudfToVeloxNode>("download", aggregation);
@@ -628,6 +632,14 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
   using Orders = std::vector<core::SortOrder>;
   auto source = std::make_shared<CudfFromVeloxNode>("upload", values());
   auto key = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "k");
+  // The build side of the joins below. A join takes no output column that is
+  // in both of its sources.
+  auto buildSource = std::make_shared<CudfFromVeloxNode>(
+      "build-upload",
+      PlanBuilder()
+          .values({makeRowVector({"u"}, {makeFlatVector<int64_t>({1})})})
+          .planNode());
+  auto buildKey = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "u");
   auto orderBy = [&](Keys keys, Orders orders) {
     return std::make_shared<CudfOrderByNode>(
         "sort",
@@ -737,17 +749,17 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     const auto hashJoin = std::make_shared<CudfHashJoinNode>(
         "join",
         source,
-        source,
+        buildSource,
         source->outputType(),
         core::JoinType::kLeftSemiFilter,
         /*nullAware=*/false,
         Keys{key},
-        Keys{key},
+        Keys{buildKey},
         /*filter=*/nullptr);
     const auto nestedLoopJoin = std::make_shared<CudfNestedLoopJoinNode>(
         "nested-loop-join",
         source,
-        source,
+        buildSource,
         source->outputType(),
         core::JoinType::kInner,
         /*joinCondition=*/nullptr);
@@ -755,51 +767,44 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     struct Case {
       // Name and ID of the node, as error messages show them.
       std::string label;
-      size_t numSources;
-      // A source of the type the node was built over, and one of another type.
-      core::PlanNodePtr same;
+      // Sources of the types the node was built over, and one of another type.
+      std::vector<core::PlanNodePtr> same;
       core::PlanNodePtr other;
       std::function<core::PlanNodePtr(std::vector<core::PlanNodePtr>)>
           withSources;
     };
     const std::vector<Case> cases{
         {"CudfFromVelox (upload)",
-         1,
-         hostSource("k"),
+         {hostSource("k")},
          hostSource("x"),
          [&](auto sources) { return upload->withSources(std::move(sources)); }},
         {"CudfToVelox (download)",
-         1,
-         sameType[0],
+         {sameType[0]},
          otherType[0],
          [&](auto sources) {
            return std::make_shared<CudfToVeloxNode>("download", source)
                ->withSources(std::move(sources));
          }},
         {"CudfHashJoin (join)",
-         2,
-         sameType[0],
+         {sameType[0], buildSource},
          otherType[0],
          [&](auto sources) {
            return hashJoin->withSources(std::move(sources));
          }},
         {"CudfNestedLoopJoin (nested-loop-join)",
-         2,
-         sameType[0],
+         {sameType[0], buildSource},
          otherType[0],
          [&](auto sources) {
            return nestedLoopJoin->withSources(std::move(sources));
          }},
         {"CudfLocalMerge (merge)",
-         1,
-         sameType[0],
+         {sameType[0]},
          otherType[0],
          [&](auto sources) {
            return localMerge->withSources(std::move(sources));
          }},
         {fmt::format("CudfLocalPartition ({})", localPartition->id()),
-         1,
-         sameType[0],
+         {sameType[0]},
          otherType[0],
          [&](auto sources) {
            return localPartition->withSources(std::move(sources));
@@ -807,19 +812,19 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     };
     for (const auto& testCase : cases) {
       SCOPED_TRACE(testCase.label);
-      std::vector<core::PlanNodePtr> sources(
-          testCase.numSources, testCase.same);
+      const auto& sources = testCase.same;
       EXPECT_EQ(testCase.withSources(sources)->sources(), sources);
 
-      for (size_t i = 0; i < testCase.numSources; ++i) {
+      for (size_t i = 0; i < sources.size(); ++i) {
         auto replaced = sources;
         replaced[i] = testCase.other;
         VELOX_ASSERT_USER_THROW(
             testCase.withSources(replaced),
             fmt::format(
-                "Rebuilding {} must keep the type of source {}: ROW<k:BIGINT>, new source has ROW<x:BIGINT>",
+                "Rebuilding {} must keep the type of source {}: {}, new source has ROW<x:BIGINT>",
                 testCase.label,
-                i));
+                i,
+                sources[i]->outputType()->toString()));
         replaced[i] = nullptr;
         VELOX_ASSERT_USER_THROW(
             testCase.withSources(replaced),
@@ -839,7 +844,6 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfLimitNode>(
         "limit",
         source,
-        input_->rowType(),
         /*offset=*/0,
         count,
         /*isPartial=*/false);
@@ -923,12 +927,12 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfHashJoinNode>(
         "join",
         source,
-        std::make_shared<CudfFromVeloxNode>("build-upload", values()),
+        buildSource,
         input_->rowType(),
         joinType,
         nullAware,
         Keys{key},
-        Keys{key},
+        Keys{buildKey},
         filter ? std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true)
                : core::TypedExprPtr{});
   };
@@ -947,7 +951,7 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfHashJoinNode>(
         "join",
         source,
-        std::make_shared<CudfFromVeloxNode>("build-upload", values()),
+        buildSource,
         input_->rowType(),
         core::JoinType::kInner,
         /*nullAware=*/false,
@@ -957,26 +961,27 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
   };
   auto missingKey = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "x");
   auto varcharKey =
-      std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "k");
+      std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "u");
   VELOX_ASSERT_USER_THROW(
       hashJoinOn({}, {}), "CudfHashJoin must have at least one join key");
   VELOX_ASSERT_USER_THROW(
-      hashJoinOn({key}, {key, key}),
+      hashJoinOn({key}, {buildKey, buildKey}),
       "CudfHashJoin must have the same number of join keys on the probe and build sides");
   VELOX_ASSERT_USER_THROW(
-      hashJoinOn({nullptr}, {key}), "CudfHashJoin join keys must not be null");
+      hashJoinOn({nullptr}, {buildKey}),
+      "CudfHashJoin join keys must not be null");
   VELOX_ASSERT_USER_THROW(
       hashJoinOn({key}, {nullptr}), "CudfHashJoin join keys must not be null");
   VELOX_ASSERT_USER_THROW(
-      hashJoinOn({missingKey}, {key}),
+      hashJoinOn({missingKey}, {buildKey}),
       "CudfHashJoin probe key not found in the probe source: x");
   VELOX_ASSERT_USER_THROW(
       hashJoinOn({key}, {missingKey}),
       "CudfHashJoin build key not found in the build source: x");
   VELOX_ASSERT_USER_THROW(
       hashJoinOn({key}, {varcharKey}),
-      "CudfHashJoin join key types on the probe and build sides must match: k is BIGINT, k is VARCHAR");
-  EXPECT_NE(hashJoinOn({key}, {key}), nullptr);
+      "CudfHashJoin join key types on the probe and build sides must match: k is BIGINT, u is VARCHAR");
+  EXPECT_NE(hashJoinOn({key}, {buildKey}), nullptr);
 
   // The same rules as core::HashJoinNode has for a null-aware join. The
   // operator implements the null handling for one key.
@@ -985,12 +990,12 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
         return std::make_shared<CudfHashJoinNode>(
             "join",
             source,
-            std::make_shared<CudfFromVeloxNode>("build-upload", values()),
+            buildSource,
             std::move(outputType),
             joinType,
             /*nullAware=*/true,
             keys,
-            keys,
+            Keys(keys.size(), buildKey),
             /*filter=*/nullptr);
       };
   VELOX_ASSERT_USER_THROW(
@@ -1010,7 +1015,7 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfNestedLoopJoinNode>(
         "join",
         source,
-        std::make_shared<CudfFromVeloxNode>("build-upload", values()),
+        buildSource,
         input_->rowType(),
         joinType,
         /*joinCondition=*/nullptr);
@@ -1044,13 +1049,12 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfTopNRowNumberNode>(
         "topn-row-number",
         arraySource,
-        arrayInput->rowType(),
         rankFunction,
         Keys{},
         Keys{std::move(sortingKey)},
         Orders{core::kAscNullsLast},
         /*limit=*/1,
-        /*generateRowNumber=*/false);
+        /*rowNumberColumnName=*/std::nullopt);
   };
   VELOX_ASSERT_USER_THROW(
       topNRowNumber(RankFunction::kRank, arrayKey),
@@ -1068,13 +1072,12 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfTopNRowNumberNode>(
         "topn-row-number",
         source,
-        input_->rowType(),
         RankFunction::kRowNumber,
         Keys{},
         std::move(sortingKeys),
         std::move(orders),
         limit,
-        /*generateRowNumber=*/false);
+        /*rowNumberColumnName=*/std::nullopt);
   };
   VELOX_ASSERT_USER_THROW(
       topNRowNumberWith({key}, {core::kAscNullsLast}, 0),
@@ -1093,13 +1096,12 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfTopNRowNumberNode>(
         "topn-row-number",
         arraySource,
-        arrayInput->rowType(),
         RankFunction::kRowNumber,
         std::move(partitionKeys),
         std::move(sortingKeys),
         std::move(orders),
         /*limit=*/1,
-        /*generateRowNumber=*/false);
+        /*rowNumberColumnName=*/std::nullopt);
   };
   VELOX_ASSERT_USER_THROW(
       topNRowNumberOn({key, key}, {arrayKey}),
@@ -1133,7 +1135,9 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
       nullptr);
 
   // The window rules are the ones the rewriter applies to a core::WindowNode.
-  auto window = [&](core::CallTypedExprPtr call, Orders orders) {
+  auto window = [&](core::CallTypedExprPtr call,
+                    Orders orders,
+                    std::vector<std::string> names) {
     using Bound = core::WindowNode::BoundType;
     core::WindowNode::Function function{
         std::move(call),
@@ -1146,10 +1150,10 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
     return std::make_shared<CudfWindowNode>(
         "window",
         source,
-        ROW({"k", "w"}, BIGINT()),
         Keys{},
         Keys{key},
         std::move(orders),
+        std::move(names),
         std::vector<core::WindowNode::Function>{std::move(function)},
         /*inputsSorted=*/false);
   };
@@ -1158,12 +1162,228 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
         BIGINT(), std::vector<core::TypedExprPtr>{}, name);
   };
   VELOX_ASSERT_USER_THROW(
-      window(windowCall("ntile"), {core::kAscNullsLast}),
+      window(windowCall("ntile"), {core::kAscNullsLast}, {"w"}),
       "Unsupported window function: ntile");
   VELOX_ASSERT_USER_THROW(
-      window(windowCall("row_number"), {}),
+      window(windowCall("row_number"), {}, {"w"}),
       "Window must have one sorting order per sorting key: 1 keys, 0 orders");
-  EXPECT_NE(window(windowCall("row_number"), {core::kAscNullsLast}), nullptr);
+  VELOX_ASSERT_USER_THROW(
+      window(windowCall("row_number"), {core::kAscNullsLast}, {}),
+      "Number of window column names and window functions in CudfWindow must be the same");
+  EXPECT_EQ(
+      *window(windowCall("row_number"), {core::kAscNullsLast}, {"w"})
+           ->outputType(),
+      *ROW({"k", "w"}, BIGINT()));
+
+  // A node that keeps the columns of its source takes its output type from
+  // it.
+  EXPECT_EQ(*limit(1)->outputType(), *input_->rowType());
+  EXPECT_EQ(
+      *std::make_shared<CudfEnforceSingleRowNode>("single-row", source)
+           ->outputType(),
+      *input_->rowType());
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<CudfLimitNode>("limit", nullptr, 0, 1, false),
+      "CudfLimit must have a source");
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<CudfEnforceSingleRowNode>("single-row", nullptr),
+      "CudfEnforceSingleRow must have a source");
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<CudfBatchConcatNode>("concat", nullptr),
+      "CudfBatchConcat must have a source");
+
+  // The nodes that add columns take the names of those columns and derive
+  // their output type, as their core counterparts do.
+  {
+    EXPECT_EQ(
+        *std::make_shared<CudfAssignUniqueIdNode>(
+             "unique-id", source, "id", /*taskUniqueId=*/1)
+             ->outputType(),
+        *ROW({"k", "id"}, BIGINT()));
+    VELOX_ASSERT_USER_THROW(
+        std::make_shared<CudfAssignUniqueIdNode>(
+            "unique-id", nullptr, "id", /*taskUniqueId=*/1),
+        "CudfAssignUniqueId must have a source");
+
+    EXPECT_EQ(
+        *std::make_shared<CudfMarkDistinctNode>(
+             "mark-distinct", source, "m", Keys{key})
+             ->outputType(),
+        *ROW({{"k", BIGINT()}, {"m", BOOLEAN()}}));
+    VELOX_ASSERT_USER_THROW(
+        std::make_shared<CudfMarkDistinctNode>(
+            "mark-distinct", nullptr, "m", Keys{key}),
+        "CudfMarkDistinct must have a source");
+
+    auto groupId = [&](core::PlanNodePtr groupIdSource) {
+      return std::make_shared<CudfGroupIdNode>(
+          "group-id",
+          std::move(groupIdSource),
+          std::vector<std::vector<std::string>>{{"g"}},
+          std::vector<core::GroupIdNode::GroupingKeyInfo>{{"g", key}},
+          Keys{key},
+          "gid",
+          /*numGroupingKeys=*/1);
+    };
+    EXPECT_EQ(
+        *groupId(source)->outputType(), *ROW({"g", "k", "gid"}, BIGINT()));
+    VELOX_ASSERT_USER_THROW(groupId(nullptr), "CudfGroupId must have a source");
+
+    core::AggregationNode::Aggregate sum;
+    sum.call = std::make_shared<core::CallTypedExpr>(
+        BIGINT(), std::vector<core::TypedExprPtr>{key}, "sum");
+    sum.rawInputTypes = {BIGINT()};
+    auto aggregation = [&](core::PlanNodePtr aggregationSource,
+                           std::vector<std::string> names) {
+      return std::make_shared<CudfAggregationNode>(
+          "aggregation",
+          std::move(aggregationSource),
+          core::AggregationNode::Step::kSingle,
+          Keys{key},
+          std::move(names),
+          std::vector<core::AggregationNode::Aggregate>{sum},
+          /*ignoreNullKeys=*/false);
+    };
+    EXPECT_EQ(
+        *aggregation(source, {"s"})->outputType(), *ROW({"k", "s"}, BIGINT()));
+    VELOX_ASSERT_USER_THROW(
+        aggregation(source, {}),
+        "Number of aggregate names and aggregates in CudfAggregation must be the same");
+    VELOX_ASSERT_USER_THROW(
+        aggregation(nullptr, {"s"}), "CudfAggregation must have a source");
+
+    // Each output column of a join is a column of exactly one source, of a
+    // side that the join type keeps.
+    auto hashJoinTo = [&](core::JoinType joinType, RowTypePtr outputType) {
+      return std::make_shared<CudfHashJoinNode>(
+          "join",
+          source,
+          buildSource,
+          std::move(outputType),
+          joinType,
+          /*nullAware=*/false,
+          Keys{key},
+          Keys{buildKey},
+          /*filter=*/nullptr);
+    };
+    EXPECT_NE(
+        hashJoinTo(core::JoinType::kInner, ROW({"u", "k"}, BIGINT())), nullptr);
+    VELOX_ASSERT_USER_THROW(
+        hashJoinTo(core::JoinType::kInner, ROW("x", BIGINT())),
+        "CudfHashJoin output column must be a column of a source that the join type keeps: x");
+    VELOX_ASSERT_USER_THROW(
+        hashJoinTo(core::JoinType::kLeftSemiFilter, ROW("u", BIGINT())),
+        "CudfHashJoin output column must be a column of a source that the join type keeps: u");
+    VELOX_ASSERT_USER_THROW(
+        hashJoinTo(core::JoinType::kInner, ROW("k", VARCHAR())),
+        "CudfHashJoin output column must have the type of its source column: k is VARCHAR, the source has BIGINT");
+    VELOX_ASSERT_USER_THROW(
+        hashJoinTo(core::JoinType::kLeftSemiProject, ROW({"k", "m"}, BIGINT())),
+        "CudfHashJoin match column must be BOOLEAN: m is BIGINT");
+    VELOX_ASSERT_USER_THROW(
+        hashJoinTo(
+            core::JoinType::kLeftSemiProject,
+            ROW({{"k", BIGINT()}, {"u", BOOLEAN()}})),
+        "CudfHashJoin match column must not have the name of a build column: u");
+    VELOX_ASSERT_USER_THROW(
+        std::make_shared<CudfHashJoinNode>(
+            "join",
+            source,
+            source,
+            input_->rowType(),
+            core::JoinType::kInner,
+            /*nullAware=*/false,
+            Keys{key},
+            Keys{key},
+            /*filter=*/nullptr),
+        "CudfHashJoin output column must not be a column of both sources: k");
+    VELOX_ASSERT_USER_THROW(
+        std::make_shared<CudfNestedLoopJoinNode>(
+            "join",
+            source,
+            buildSource,
+            ROW("x", BIGINT()),
+            core::JoinType::kInner,
+            /*joinCondition=*/nullptr),
+        "CudfNestedLoopJoin output column must be a column of a source that the join type keeps: x");
+    // The core nested loop join accepts a left semi project join that
+    // outputs build columns. The cuDF operator does not fill them, so the
+    // rewriter leaves such a join on the CPU.
+    const auto semiProjectType =
+        ROW({{"k", BIGINT()}, {"u", BIGINT()}, {"m", BOOLEAN()}});
+    EXPECT_EQ(
+        CudfNestedLoopJoinNode::unsupportedReason(
+            core::JoinType::kLeftSemiProject,
+            buildSource->outputType(),
+            semiProjectType),
+        "NestedLoopJoin left semi project join cannot output build columns: u");
+    VELOX_ASSERT_USER_THROW(
+        std::make_shared<CudfNestedLoopJoinNode>(
+            "join",
+            source,
+            buildSource,
+            semiProjectType,
+            core::JoinType::kLeftSemiProject,
+            /*joinCondition=*/nullptr),
+        "NestedLoopJoin left semi project join cannot output build columns: u");
+    EXPECT_NE(
+        std::make_shared<CudfNestedLoopJoinNode>(
+            "join",
+            source,
+            buildSource,
+            ROW({{"k", BIGINT()}, {"m", BOOLEAN()}}),
+            core::JoinType::kLeftSemiProject,
+            /*joinCondition=*/nullptr),
+        nullptr);
+    VELOX_ASSERT_USER_THROW(
+        hashJoinTo(
+            core::JoinType::kLeftSemiProject,
+            ROW({{"u", BIGINT()}, {"k", BOOLEAN()}})),
+        "CudfHashJoin match column must not have the name of a probe column: k");
+    VELOX_ASSERT_USER_THROW(
+        hashJoinTo(core::JoinType::kRightSemiFilter, ROW("k", BIGINT())),
+        "CudfHashJoin output column must be a column of a source that the join type keeps: k");
+    VELOX_ASSERT_USER_THROW(
+        std::make_shared<CudfHashJoinNode>(
+            "join",
+            nullptr,
+            buildSource,
+            input_->rowType(),
+            core::JoinType::kInner,
+            /*nullAware=*/false,
+            Keys{key},
+            Keys{buildKey},
+            /*filter=*/nullptr),
+        "CudfHashJoin must have a probe source");
+    VELOX_ASSERT_USER_THROW(
+        std::make_shared<CudfNestedLoopJoinNode>(
+            "join",
+            nullptr,
+            buildSource,
+            input_->rowType(),
+            core::JoinType::kInner,
+            /*joinCondition=*/nullptr),
+        "CudfNestedLoopJoin must have a probe source");
+
+    // A TopNRowNumber appends a BIGINT column if it has a name for it.
+    auto topNRowNumberNamed = [&](std::optional<std::string> name) {
+      return std::make_shared<CudfTopNRowNumberNode>(
+          "topn-row-number",
+          source,
+          RankFunction::kRowNumber,
+          Keys{},
+          Keys{key},
+          Orders{core::kAscNullsLast},
+          /*limit=*/1,
+          std::move(name));
+    };
+    EXPECT_EQ(
+        *topNRowNumberNamed("rn")->outputType(), *ROW({"k", "rn"}, BIGINT()));
+    EXPECT_TRUE(topNRowNumberNamed("rn")->generateRowNumber());
+    EXPECT_EQ(
+        *topNRowNumberNamed(std::nullopt)->outputType(), *input_->rowType());
+    EXPECT_FALSE(topNRowNumberNamed(std::nullopt)->generateRowNumber());
+  }
 
   VELOX_ASSERT_THROW(source->serialize(), "is not serializable");
   VELOX_ASSERT_THROW(
@@ -1231,7 +1451,6 @@ TEST_F(PhysicalPlanTest, constructTopNRowNumberWithoutCpuCounterpart) {
   auto topN = std::make_shared<CudfTopNRowNumberNode>(
       "top-n",
       source,
-      data->rowType(),
       core::TopNRowNumberNode::RankFunction::kRowNumber,
       std::vector<core::FieldAccessTypedExprPtr>{
           std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")},
@@ -1239,7 +1458,7 @@ TEST_F(PhysicalPlanTest, constructTopNRowNumberWithoutCpuCounterpart) {
           std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c1")},
       std::vector<core::SortOrder>{core::SortOrder(true, false)},
       /*limit=*/1,
-      /*generateRowNumber=*/false);
+      /*rowNumberColumnName=*/std::nullopt);
   AssertQueryBuilder(std::make_shared<CudfToVeloxNode>("download", topN))
       .assertResults(makeRowVector(
           {"c0", "c1"},

@@ -951,6 +951,38 @@ TEST_F(PlanRewriterTest, customComparisonKeysStayOnCpu) {
   }
 }
 
+// The cuDF nested loop join fills only probe columns and the match column of
+// a left semi project join, and core accepts build columns in that output.
+TEST_F(PlanRewriterTest, semiProjectBuildColumnStaysOnCpu) {
+  auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto source = [&](const std::string& name) {
+    return PlanBuilder(ids)
+        .values({BaseVector::create<RowVector>(ROW(name, BIGINT()), 0, pool())})
+        .planNode();
+  };
+  const auto makePlan = [&](const RowTypePtr& outputType) {
+    return std::make_shared<core::NestedLoopJoinNode>(
+        ids->next(),
+        core::JoinType::kLeftSemiProject,
+        nullptr,
+        source("k"),
+        source("u_k"),
+        outputType);
+  };
+
+  EXPECT_EQ(
+      detail::tryLower(
+          makePlan(ROW({{"k", BIGINT()}, {"u_k", BIGINT()}, {"m", BOOLEAN()}})),
+          *queryCtx_)
+          .unsupportedReason,
+      "NestedLoopJoin left semi project join cannot output build columns: u_k");
+  EXPECT_EQ(
+      detail::tryLower(
+          makePlan(ROW({{"k", BIGINT()}, {"m", BOOLEAN()}})), *queryCtx_)
+          .unsupportedReason,
+      std::nullopt);
+}
+
 // The constructor of a cuDF plan node throws for arguments that no operator
 // can run. Such a plan is invalid, which is different from a plan that cuDF
 // does not support, so the rewrite fails and does not leave the node on the

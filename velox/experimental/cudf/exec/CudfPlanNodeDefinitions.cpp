@@ -95,9 +95,9 @@ struct AggregationDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
         node->step(),
         node->groupingKeys(),
+        node->aggregateNames(),
         node->aggregates(),
         node->ignoreNullKeys());
   }
@@ -208,13 +208,14 @@ struct TopNRowNumberDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
         node->rankFunction(),
         node->partitionKeys(),
         node->sortingKeys(),
         node->sortingOrders(),
         node->limit(),
-        node->generateRowNumber());
+        node->generateRowNumber()
+            ? std::make_optional(node->outputType()->names().back())
+            : std::nullopt);
   }
 };
 
@@ -250,7 +251,6 @@ struct LimitDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
         node->offset(),
         node->count(),
         node->isPartial());
@@ -269,7 +269,7 @@ struct AssignUniqueIdDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
+        node->outputType()->names().back(),
         node->taskUniqueId());
   }
 
@@ -306,7 +306,7 @@ struct MarkDistinctDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
+        node->outputType()->names().back(),
         node->distinctKeys());
   }
 };
@@ -320,8 +320,7 @@ struct EnforceSingleRowDefinition {
   static std::shared_ptr<const CudfNode> lower(
       const std::shared_ptr<const CoreNode>& node,
       core::PlanNodePtr source) {
-    return std::make_shared<CudfNode>(
-        node->id(), std::move(source), node->outputType());
+    return std::make_shared<CudfNode>(node->id(), std::move(source));
   }
 };
 
@@ -337,13 +336,20 @@ struct GroupIdDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
         node->groupingSets(),
         node->groupingKeyInfos(),
         node->aggregationInputs(),
+        node->groupIdName(),
         node->numGroupingKeys());
   }
 };
+
+// Returns the names of the columns that 'node' appends to its input, one for
+// each window function.
+std::vector<std::string> windowColumnNames(const core::WindowNode& node) {
+  const auto& names = node.outputType()->names();
+  return {names.end() - node.windowFunctions().size(), names.end()};
+}
 
 struct WindowDefinition {
   using CoreNode = core::WindowNode;
@@ -364,10 +370,10 @@ struct WindowDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         std::move(source),
-        node->outputType(),
         node->partitionKeys(),
         node->sortingKeys(),
         node->sortingOrders(),
+        windowColumnNames(*node),
         node->windowFunctions(),
         node->inputsSorted());
   }
@@ -417,7 +423,8 @@ struct NestedLoopJoinDefinition {
   using CudfNode = CudfNestedLoopJoinNode;
 
   static std::optional<std::string> unsupportedReason(const CoreNode& node) {
-    return CudfNode::unsupportedReason(node.joinType());
+    return CudfNode::unsupportedReason(
+        node.joinType(), node.sources()[1]->outputType(), node.outputType());
   }
 
   static std::shared_ptr<const CudfNode> lower(

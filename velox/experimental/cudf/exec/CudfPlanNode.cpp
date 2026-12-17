@@ -81,12 +81,178 @@ void checkSortingKeys(
   }
 }
 
-// Returns the output type of 'source', which a sort keeps as its own.
-const RowTypePtr& sortedType(
+// Returns the output type of 'source', for a node whose output has the
+// columns of its source.
+const RowTypePtr& sourceType(
     std::string_view nodeName,
     const core::PlanNodePtr& source) {
   VELOX_USER_CHECK_NOT_NULL(source, "{} must have a source", nodeName);
   return source->outputType();
+}
+
+// Returns the columns of 'source', followed by a column of 'type' named
+// 'name' if that is set.
+RowTypePtr withAppendedColumn(
+    std::string_view nodeName,
+    const core::PlanNodePtr& source,
+    const std::optional<std::string>& name,
+    const TypePtr& type) {
+  const auto& columns = sourceType(nodeName, source);
+  if (!name.has_value()) {
+    return columns;
+  }
+  return columns->unionWith(std::vector<std::string>{name.value()}, type);
+}
+
+// Returns the grouping keys followed by one column for each aggregate, with
+// the type of its call, as core::AggregationNode derives its output type.
+RowTypePtr aggregationOutputType(
+    const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys,
+    const std::vector<std::string>& aggregateNames,
+    const std::vector<core::AggregationNode::Aggregate>& aggregates) {
+  VELOX_USER_CHECK_EQ(
+      aggregateNames.size(),
+      aggregates.size(),
+      "Number of aggregate names and aggregates in CudfAggregation must be the same");
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  for (const auto& key : groupingKeys) {
+    VELOX_USER_CHECK_NOT_NULL(
+        key, "CudfAggregation grouping keys must not be null");
+    names.push_back(key->name());
+    types.push_back(key->type());
+  }
+  for (size_t i = 0; i < aggregates.size(); ++i) {
+    VELOX_USER_CHECK_NOT_NULL(
+        aggregates[i].call, "CudfAggregation aggregates must have a call");
+    names.push_back(aggregateNames[i]);
+    types.push_back(aggregates[i].call->type());
+  }
+  return ROW(std::move(names), std::move(types));
+}
+
+// Returns the grouping keys under their output names, then the aggregation
+// inputs, then the BIGINT group ID, as core::GroupIdNode derives its output
+// type.
+RowTypePtr groupIdOutputType(
+    const std::vector<core::GroupIdNode::GroupingKeyInfo>& groupingKeyInfos,
+    const std::vector<core::FieldAccessTypedExprPtr>& aggregationInputs,
+    const std::string& groupIdName) {
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  for (const auto& info : groupingKeyInfos) {
+    VELOX_USER_CHECK_NOT_NULL(
+        info.input, "CudfGroupId grouping keys must not be null");
+    names.push_back(info.output);
+    types.push_back(info.input->type());
+  }
+  for (const auto& input : aggregationInputs) {
+    VELOX_USER_CHECK_NOT_NULL(
+        input, "CudfGroupId aggregation inputs must not be null");
+    names.push_back(input->name());
+    types.push_back(input->type());
+  }
+  names.push_back(groupIdName);
+  types.push_back(BIGINT());
+  return ROW(std::move(names), std::move(types));
+}
+
+// Returns the columns of 'source' followed by one column for each window
+// function, with the type of its call, as core::WindowNode derives its
+// output type.
+RowTypePtr windowOutputType(
+    const core::PlanNodePtr& source,
+    const std::vector<std::string>& windowColumnNames,
+    const std::vector<core::WindowNode::Function>& windowFunctions) {
+  const auto& columns = sourceType("CudfWindow", source);
+  VELOX_USER_CHECK_EQ(
+      windowColumnNames.size(),
+      windowFunctions.size(),
+      "Number of window column names and window functions in CudfWindow must be the same");
+  auto names = columns->names();
+  auto types = columns->children();
+  for (size_t i = 0; i < windowFunctions.size(); ++i) {
+    VELOX_USER_CHECK_NOT_NULL(
+        windowFunctions[i].functionCall,
+        "CudfWindow window functions must have a call");
+    names.push_back(windowColumnNames[i]);
+    types.push_back(windowFunctions[i].functionCall->type());
+  }
+  return ROW(std::move(names), std::move(types));
+}
+
+// Checks the output type of a join. Each output column is a column of
+// exactly one source and has its type, and a semi project join appends a
+// BOOLEAN match column whose name is in neither source, as in
+// core::AbstractJoinNode::validate() and the core::NestedLoopJoinNode
+// constructor. 'keepsProbeColumns' and 'keepsBuildColumns' say which sides an
+// output column may come from. The nested loop join passes true for both and
+// keeps build columns out of a left semi project join in unsupportedReason().
+void checkJoinOutputType(
+    std::string_view nodeName,
+    core::JoinType joinType,
+    const RowTypePtr& probeType,
+    const RowTypePtr& buildType,
+    const RowTypePtr& outputType,
+    bool keepsProbeColumns,
+    bool keepsBuildColumns) {
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType, "{} must have an output type", nodeName);
+  auto numColumns = outputType->size();
+  if (core::isLeftSemiProjectJoin(joinType) ||
+      core::isRightSemiProjectJoin(joinType)) {
+    VELOX_USER_CHECK_GT(
+        numColumns,
+        0,
+        "{} output type must end with the match column",
+        nodeName);
+    --numColumns;
+    const auto& name = outputType->nameOf(numColumns);
+    VELOX_USER_CHECK(
+        outputType->childAt(numColumns)->isBoolean(),
+        "{} match column must be BOOLEAN: {} is {}",
+        nodeName,
+        name,
+        outputType->childAt(numColumns)->toString());
+    VELOX_USER_CHECK(
+        !probeType->containsChild(name),
+        "{} match column must not have the name of a probe column: {}",
+        nodeName,
+        name);
+    VELOX_USER_CHECK(
+        !buildType->containsChild(name),
+        "{} match column must not have the name of a build column: {}",
+        nodeName,
+        name);
+  }
+  for (uint32_t i = 0; i < numColumns; ++i) {
+    const auto& name = outputType->nameOf(i);
+    const auto probeIndex = probeType->getChildIdxIfExists(name);
+    const auto buildIndex = buildType->getChildIdxIfExists(name);
+    VELOX_USER_CHECK(
+        !(probeIndex.has_value() && buildIndex.has_value()),
+        "{} output column must not be a column of both sources: {}",
+        nodeName,
+        name);
+    TypePtr sourceColumnType;
+    if (keepsProbeColumns && probeIndex.has_value()) {
+      sourceColumnType = probeType->childAt(probeIndex.value());
+    } else if (keepsBuildColumns && buildIndex.has_value()) {
+      sourceColumnType = buildType->childAt(buildIndex.value());
+    }
+    VELOX_USER_CHECK_NOT_NULL(
+        sourceColumnType,
+        "{} output column must be a column of a source that the join type keeps: {}",
+        nodeName,
+        name);
+    VELOX_USER_CHECK(
+        sourceColumnType->equivalent(*outputType->childAt(i)),
+        "{} output column must have the type of its source column: {} is {}, the source has {}",
+        nodeName,
+        name,
+        outputType->childAt(i)->toString(),
+        sourceColumnType->toString());
+  }
 }
 
 // Checks the sources that replace those of 'node': as many as it has, none
@@ -252,6 +418,8 @@ CudfFilterProjectNode::CudfFilterProjectNode(
       filter_(std::move(filter)),
       projections_(std::move(projections)),
       lazyDereference_(lazyDereference) {
+  VELOX_USER_CHECK_NOT_NULL(
+      sources_[0], "CudfFilterProject must have a source");
   VELOX_USER_CHECK(
       filter_ != nullptr || projectNodeId_.has_value(),
       "CudfFilterProject must have a filter or a project node ID");
@@ -580,16 +748,79 @@ void CudfWindowNode::addDetails(std::stringstream& stream) const {
 CudfAggregationNode::CudfAggregationNode(
     const core::PlanNodeId& id,
     core::PlanNodePtr source,
-    RowTypePtr outputType,
     core::AggregationNode::Step step,
     std::vector<core::FieldAccessTypedExprPtr> groupingKeys,
+    const std::vector<std::string>& aggregateNames,
     std::vector<core::AggregationNode::Aggregate> aggregates,
     bool ignoreNullKeys)
-    : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          aggregationOutputType(groupingKeys, aggregateNames, aggregates)),
       step_(step),
       groupingKeys_(std::move(groupingKeys)),
       aggregates_(std::move(aggregates)),
-      ignoreNullKeys_(ignoreNullKeys) {}
+      ignoreNullKeys_(ignoreNullKeys) {
+  VELOX_USER_CHECK_NOT_NULL(sources_[0], "CudfAggregation must have a source");
+}
+
+CudfBatchConcatNode::CudfBatchConcatNode(
+    const core::PlanNodeId& id,
+    core::PlanNodePtr source)
+    : CudfUnaryPlanNode(id, source, sourceType("CudfBatchConcat", source)) {}
+
+CudfAssignUniqueIdNode::CudfAssignUniqueIdNode(
+    const core::PlanNodeId& id,
+    core::PlanNodePtr source,
+    const std::string& idName,
+    int32_t taskUniqueId)
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          withAppendedColumn("CudfAssignUniqueId", source, idName, BIGINT())),
+      taskUniqueId_(taskUniqueId) {}
+
+CudfMarkDistinctNode::CudfMarkDistinctNode(
+    const core::PlanNodeId& id,
+    core::PlanNodePtr source,
+    const std::string& markerName,
+    std::vector<core::FieldAccessTypedExprPtr> distinctKeys)
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          withAppendedColumn(
+              "CudfMarkDistinct",
+              source,
+              markerName,
+              BOOLEAN())),
+      distinctKeys_(std::move(distinctKeys)) {}
+
+CudfEnforceSingleRowNode::CudfEnforceSingleRowNode(
+    const core::PlanNodeId& id,
+    core::PlanNodePtr source)
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          sourceType("CudfEnforceSingleRow", source)) {}
+
+CudfGroupIdNode::CudfGroupIdNode(
+    const core::PlanNodeId& id,
+    core::PlanNodePtr source,
+    std::vector<std::vector<std::string>> groupingSets,
+    std::vector<core::GroupIdNode::GroupingKeyInfo> groupingKeyInfos,
+    std::vector<core::FieldAccessTypedExprPtr> aggregationInputs,
+    const std::string& groupIdName,
+    int32_t numGroupingKeys)
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          groupIdOutputType(groupingKeyInfos, aggregationInputs, groupIdName)),
+      groupingSets_(std::move(groupingSets)),
+      groupingKeyInfos_(std::move(groupingKeyInfos)),
+      aggregationInputs_(std::move(aggregationInputs)),
+      numGroupingKeys_(numGroupingKeys) {
+  VELOX_USER_CHECK_NOT_NULL(sources_[0], "CudfGroupId must have a source");
+}
 
 core::PlanNodePtr CudfFromVeloxNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
@@ -693,6 +924,10 @@ CudfHashJoinNode::CudfHashJoinNode(
       filter_(std::move(filter)),
       sources_{std::move(probeSource), std::move(buildSource)},
       outputType_(std::move(outputType)) {
+  VELOX_USER_CHECK_NOT_NULL(
+      sources_[0], "CudfHashJoin must have a probe source");
+  VELOX_USER_CHECK_NOT_NULL(
+      sources_[1], "CudfHashJoin must have a build source");
   // The same rules as core::AbstractJoinNode::validate() has for its keys.
   VELOX_USER_CHECK(
       !leftKeys_.empty(), "CudfHashJoin must have at least one join key");
@@ -740,11 +975,29 @@ CudfHashJoinNode::CudfHashJoinNode(
   const auto unsupported =
       unsupportedReason(joinType_, nullAware_, filter_ != nullptr);
   VELOX_USER_CHECK(!unsupported.has_value(), "{}", unsupported.value_or(""));
+  // The sides that core::AbstractJoinNode::validate() lets a join of this
+  // type output.
+  const bool keepsProbeColumns = !core::isRightSemiFilterJoin(joinType_) &&
+      !core::isRightSemiProjectJoin(joinType_) &&
+      !core::isRightAntiJoin(joinType_);
+  const bool keepsBuildColumns = !core::isLeftSemiFilterJoin(joinType_) &&
+      !core::isLeftSemiProjectJoin(joinType_) && !core::isAntiJoin(joinType_) &&
+      !core::isCountingJoin(joinType_);
+  checkJoinOutputType(
+      "CudfHashJoin",
+      joinType_,
+      probeType,
+      buildType,
+      outputType_,
+      keepsProbeColumns,
+      keepsBuildColumns);
 }
 
 // static
 std::optional<std::string> CudfNestedLoopJoinNode::unsupportedReason(
-    core::JoinType joinType) {
+    core::JoinType joinType,
+    const RowTypePtr& buildType,
+    const RowTypePtr& outputType) {
   switch (joinType) {
     case core::JoinType::kInner:
     case core::JoinType::kLeft:
@@ -754,6 +1007,17 @@ std::optional<std::string> CudfNestedLoopJoinNode::unsupportedReason(
       break;
     default:
       return fmt::format("NestedLoopJoin unsupported join type: {}", joinType);
+  }
+  // CudfNestedLoopJoinProbe fills only the probe columns and the match
+  // column of a left semi project join.
+  if (core::isLeftSemiProjectJoin(joinType)) {
+    for (uint32_t i = 0; i + 1 < outputType->size(); ++i) {
+      if (buildType->containsChild(outputType->nameOf(i))) {
+        return fmt::format(
+            "NestedLoopJoin left semi project join cannot output build columns: {}",
+            outputType->nameOf(i));
+      }
+    }
   }
   return std::nullopt;
 }
@@ -770,8 +1034,23 @@ CudfNestedLoopJoinNode::CudfNestedLoopJoinNode(
       joinCondition_(std::move(joinCondition)),
       sources_{std::move(probeSource), std::move(buildSource)},
       outputType_(std::move(outputType)) {
-  const auto unsupported = unsupportedReason(joinType_);
+  VELOX_USER_CHECK_NOT_NULL(
+      sources_[0], "CudfNestedLoopJoin must have a probe source");
+  VELOX_USER_CHECK_NOT_NULL(
+      sources_[1], "CudfNestedLoopJoin must have a build source");
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType_, "CudfNestedLoopJoin must have an output type");
+  const auto unsupported =
+      unsupportedReason(joinType_, sources_[1]->outputType(), outputType_);
   VELOX_USER_CHECK(!unsupported.has_value(), "{}", unsupported.value_or(""));
+  checkJoinOutputType(
+      "CudfNestedLoopJoin",
+      joinType_,
+      sources_[0]->outputType(),
+      sources_[1]->outputType(),
+      outputType_,
+      /*keepsProbeColumns=*/true,
+      /*keepsBuildColumns=*/true);
 }
 
 CudfOrderByNode::CudfOrderByNode(
@@ -780,29 +1059,12 @@ CudfOrderByNode::CudfOrderByNode(
     std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
     std::vector<core::SortOrder> sortingOrders,
     bool isPartial)
-    : CudfUnaryPlanNode(id, source, sortedType("CudfOrderBy", source)),
+    : CudfUnaryPlanNode(id, source, sourceType("CudfOrderBy", source)),
       sortingKeys_(std::move(sortingKeys)),
       sortingOrders_(std::move(sortingOrders)),
       isPartial_(isPartial) {
   checkSortingKeys("CudfOrderBy", sortingKeys_, sortingOrders_);
 }
-
-namespace {
-
-// Returns the columns of 'source', followed by a BIGINT column named
-// 'rowNumberColumnName' if that is set.
-RowTypePtr rowNumberOutputType(
-    const core::PlanNodePtr& source,
-    const std::optional<std::string>& rowNumberColumnName) {
-  VELOX_USER_CHECK_NOT_NULL(source, "CudfRowNumber must have a source");
-  if (!rowNumberColumnName.has_value()) {
-    return source->outputType();
-  }
-  return source->outputType()->unionWith(
-      std::vector<std::string>{rowNumberColumnName.value()}, BIGINT());
-}
-
-} // namespace
 
 CudfRowNumberNode::CudfRowNumberNode(
     const core::PlanNodeId& id,
@@ -813,7 +1075,11 @@ CudfRowNumberNode::CudfRowNumberNode(
     : CudfUnaryPlanNode(
           id,
           source,
-          rowNumberOutputType(source, rowNumberColumnName)),
+          withAppendedColumn(
+              "CudfRowNumber",
+              source,
+              rowNumberColumnName,
+              BIGINT())),
       partitionKeys_(std::move(partitionKeys)),
       limit_(limit) {
   for (const auto& key : partitionKeys_) {
@@ -824,11 +1090,10 @@ CudfRowNumberNode::CudfRowNumberNode(
 CudfLimitNode::CudfLimitNode(
     const core::PlanNodeId& id,
     core::PlanNodePtr source,
-    RowTypePtr outputType,
     int64_t offset,
     int64_t count,
     bool isPartial)
-    : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
+    : CudfUnaryPlanNode(id, source, sourceType("CudfLimit", source)),
       offset_(offset),
       count_(count),
       isPartial_(isPartial) {
@@ -846,7 +1111,7 @@ CudfTopNNode::CudfTopNNode(
     std::vector<core::SortOrder> sortingOrders,
     int64_t count,
     bool isPartial)
-    : CudfUnaryPlanNode(id, source, sortedType("CudfTopN", source)),
+    : CudfUnaryPlanNode(id, source, sourceType("CudfTopN", source)),
       sortingKeys_(std::move(sortingKeys)),
       sortingOrders_(std::move(sortingOrders)),
       count_(count),
@@ -890,20 +1155,26 @@ std::optional<std::string> CudfTopNRowNumberNode::unsupportedReason(
 CudfTopNRowNumberNode::CudfTopNRowNumberNode(
     const core::PlanNodeId& id,
     core::PlanNodePtr source,
-    RowTypePtr outputType,
     core::TopNRowNumberNode::RankFunction rankFunction,
     std::vector<core::FieldAccessTypedExprPtr> partitionKeys,
     std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
     std::vector<core::SortOrder> sortingOrders,
     int32_t limit,
-    bool generateRowNumber)
-    : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
+    const std::optional<std::string>& rowNumberColumnName)
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          withAppendedColumn(
+              "CudfTopNRowNumber",
+              source,
+              rowNumberColumnName,
+              BIGINT())),
       rankFunction_(rankFunction),
       partitionKeys_(std::move(partitionKeys)),
       sortingKeys_(std::move(sortingKeys)),
       sortingOrders_(std::move(sortingOrders)),
       limit_(limit),
-      generateRowNumber_(generateRowNumber) {
+      generateRowNumber_(rowNumberColumnName.has_value()) {
   VELOX_USER_CHECK_GT(
       limit_,
       0,
@@ -940,13 +1211,16 @@ CudfTopNRowNumberNode::CudfTopNRowNumberNode(
 CudfWindowNode::CudfWindowNode(
     const core::PlanNodeId& id,
     core::PlanNodePtr source,
-    RowTypePtr outputType,
     std::vector<core::FieldAccessTypedExprPtr> partitionKeys,
     std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
     std::vector<core::SortOrder> sortingOrders,
+    const std::vector<std::string>& windowColumnNames,
     std::vector<core::WindowNode::Function> windowFunctions,
     bool inputsSorted)
-    : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          windowOutputType(source, windowColumnNames, windowFunctions)),
       partitionKeys_(std::move(partitionKeys)),
       sortingKeys_(std::move(sortingKeys)),
       sortingOrders_(std::move(sortingOrders)),
