@@ -42,7 +42,8 @@ class CudfPlanRewriter {
 
   /// Returns the rewritten plan of 'root', which passes validateCudfPlan().
   /// Throws a user error if cuDF is not registered, if
-  /// 'cudf.driver_adapter_enabled' is true, if two nodes share an ID, if
+  /// 'cudf.driver_adapter_enabled' is true, if two nodes share an ID, if the
+  /// plan has a core::FixedPointNode, whose nested plans are not rewritten, if
   /// cuDF cannot run a node and 'config.allowCpuFallback' is false, or if
   /// cuDF is disabled for the query and a catalog it scans has 'cudf.enabled'
   /// set to true.

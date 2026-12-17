@@ -531,6 +531,13 @@ class Rewriter {
   // Places 'node' bottom-up. Only rewriteNode() looks at what the consumer
   // of 'node' needs.
   RewriteResult rewriteImpl(const core::PlanNodePtr& node) {
+    // A fixed point runs its initial, body and convergence plans as subtasks.
+    // They are not sources of the node, so nothing here rewrites them, and a
+    // cuDF scan or a UCX exchange in one would hand cuDF vectors to the loop.
+    VELOX_USER_CHECK(
+        !node->is<core::FixedPointNode>(),
+        "FixedPoint is not supported by the cuDF plan rewriter: {}",
+        node->id());
     if (auto traits = detail::customCudfPlanNodeTraits(node, *queryCtx_)) {
       VELOX_USER_CHECK_EQ(
           traits->inputs.size(),

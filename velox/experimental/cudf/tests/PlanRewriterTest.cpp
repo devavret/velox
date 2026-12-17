@@ -1018,6 +1018,38 @@ TEST_F(PlanRewriterTest, lazyDereferenceOverFilterIsRejected) {
       "CudfFilterProject lazy dereference must not have a filter");
 }
 
+// A fixed point runs its nested plans as subtasks, and the rewriter does not
+// rewrite them, so it fails a plan that has one anywhere.
+TEST_F(PlanRewriterTest, fixedPointIsRejected) {
+  const auto schema = ROW("x", BIGINT());
+  const auto fixedPoint = std::make_shared<core::FixedPointNode>(
+      "fixed_point",
+      std::vector<core::StateDeclarationPtr>{
+          std::make_shared<core::VectorStateDeclaration>(
+              "n", schema, /*initialPlan=*/nullptr, /*append=*/false)},
+      std::vector<core::PlanNodePtr>{std::make_shared<core::StateSourceNode>(
+          "state_source", "n", schema->names(), /*delta=*/false, schema)},
+      core::ConvergenceConfig{
+          .maxIterations = 1, .errorWhenMaxIterationReached = false},
+      "n");
+  // TearDown() restores the setting.
+  for (const bool allowCpuFallback : {true, false}) {
+    SCOPED_TRACE(allowCpuFallback);
+    CudfConfig::getInstance().allowCpuFallback = allowCpuFallback;
+    VELOX_ASSERT_USER_THROW(
+        rewriteToCudfPlan(fixedPoint, queryCtx_),
+        "FixedPoint is not supported by the cuDF plan rewriter: fixed_point");
+    VELOX_ASSERT_USER_THROW(
+        rewriteToCudfPlan(
+            PlanBuilder()
+                .addNode([&](auto, auto) { return fixedPoint; })
+                .project({"x + 1"})
+                .planNode(),
+            queryCtx_),
+        "FixedPoint is not supported by the cuDF plan rewriter: fixed_point");
+  }
+}
+
 TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   auto gpuRegion = [&] {

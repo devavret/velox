@@ -50,7 +50,9 @@ plan already holds. The general driver adapter differs for a table scan: it
 keeps a scan that cuDF cannot read on the CPU without failing. A plan that is
 invalid, such as a local merge with fewer sorting orders than sorting keys,
 fails the rewrite with either setting: that is an error in the plan, not an
-operator that cuDF does not support. The
+operator that cuDF does not support. A plan with a `FixedPoint` node also
+fails with either setting: the node runs its nested plans as subtasks, and the
+rewriter does not rewrite them. The
 caller sets this field, for example from its own session
 property; the rewriter does not read `cudf.allow_cpu_fallback`, which only the
 general driver adapter uses.
