@@ -26,6 +26,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/type/tests/utils/CustomTypesForTesting.h"
 #include "velox/vector/arrow/Abi.h"
 
 #include <gmock/gmock.h>
@@ -1026,11 +1027,16 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
   using RankFunction = core::TopNRowNumberNode::RankFunction;
   auto arrayKey =
       std::make_shared<core::FieldAccessTypedExpr>(ARRAY(BIGINT()), "a");
-  // A source that has both sorting keys used below.
+  const auto customType =
+      ::facebook::velox::test::BIGINT_TYPE_WITH_CUSTOM_COMPARISON();
+  auto customKey =
+      std::make_shared<core::FieldAccessTypedExpr>(customType, "c");
+  // A source that has the sorting keys used below.
   auto arrayInput = makeRowVector(
-      {"k", "a"},
+      {"k", "a", "c"},
       {makeFlatVector<int64_t>({3, 1, 2}),
-       makeArrayVector<int64_t>({{1}, {2}, {3}})});
+       makeArrayVector<int64_t>({{1}, {2}, {3}}),
+       makeFlatVector<int64_t>({1, 2, 3}, customType)});
   auto arraySource = std::make_shared<CudfFromVeloxNode>(
       "array-upload", PlanBuilder().values({arrayInput}).planNode());
   auto topNRowNumber = [&](RankFunction rankFunction,
@@ -1051,6 +1057,9 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
       "TopNRowNumber ranking function or key types are not supported by cuDF");
   VELOX_ASSERT_USER_THROW(
       topNRowNumber(RankFunction::kDenseRank, arrayKey),
+      "TopNRowNumber ranking function or key types are not supported by cuDF");
+  VELOX_ASSERT_USER_THROW(
+      topNRowNumber(RankFunction::kRank, customKey),
       "TopNRowNumber ranking function or key types are not supported by cuDF");
   EXPECT_NE(topNRowNumber(RankFunction::kRowNumber, arrayKey), nullptr);
   EXPECT_NE(topNRowNumber(RankFunction::kRank, key), nullptr);

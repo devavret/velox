@@ -331,13 +331,10 @@ class CudfHashJoinNode : public CudfPlanNode {
 /// and the second is the build side.
 class CudfNestedLoopJoinNode : public CudfPlanNode {
  public:
-  /// Returns why cuDF does not implement a nested loop join of 'joinType'
-  /// with 'joinCondition', or std::nullopt if it does. cuDF implements inner,
-  /// left, right, full and left semi project joins, with a condition that
-  /// compares no type with custom comparison. 'joinCondition' may be null.
-  static std::optional<std::string> unsupportedReason(
-      core::JoinType joinType,
-      const core::TypedExprPtr& joinCondition);
+  /// Returns why cuDF does not implement a nested loop join of 'joinType', or
+  /// std::nullopt if it does. cuDF implements inner, left, right, full and
+  /// left semi project joins.
+  static std::optional<std::string> unsupportedReason(core::JoinType joinType);
 
   /// Throws if unsupportedReason() has a reason for the join.
   CudfNestedLoopJoinNode(

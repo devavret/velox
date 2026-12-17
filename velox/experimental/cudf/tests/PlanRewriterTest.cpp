@@ -930,6 +930,25 @@ TEST_F(PlanRewriterTest, customComparisonKeysStayOnCpu) {
     const auto lowered = detail::tryLower(plan, *queryCtx_);
     EXPECT_EQ(lowered.unsupportedReason, std::nullopt);
   }
+
+  // A join condition is folded first. This one has a TIMESTAMP WITH TIME ZONE
+  // only inside an expression that folds to a constant, so nothing with
+  // custom comparison is left.
+  {
+    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    const auto source = [&](const std::string& name) {
+      return PlanBuilder(ids).values(
+          {BaseVector::create<RowVector>(ROW(name, BIGINT()), 0, pool())});
+    };
+    const auto plan = source("k")
+                          .nestedLoopJoin(
+                              source("u_k").planNode(),
+                              "k > year(from_unixtime(0.0, 'UTC'))",
+                              {"k"})
+                          .planNode();
+    EXPECT_EQ(
+        detail::tryLower(plan, *queryCtx_).unsupportedReason, std::nullopt);
+  }
 }
 
 // The constructor of a cuDF plan node throws for arguments that no operator

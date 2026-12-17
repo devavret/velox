@@ -744,8 +744,7 @@ CudfHashJoinNode::CudfHashJoinNode(
 
 // static
 std::optional<std::string> CudfNestedLoopJoinNode::unsupportedReason(
-    core::JoinType joinType,
-    const core::TypedExprPtr& joinCondition) {
+    core::JoinType joinType) {
   switch (joinType) {
     case core::JoinType::kInner:
     case core::JoinType::kLeft:
@@ -755,10 +754,6 @@ std::optional<std::string> CudfNestedLoopJoinNode::unsupportedReason(
       break;
     default:
       return fmt::format("NestedLoopJoin unsupported join type: {}", joinType);
-  }
-  if (joinCondition != nullptr &&
-      findCustomComparison(joinCondition) != nullptr) {
-    return "NestedLoopJoin condition has custom comparison semantics";
   }
   return std::nullopt;
 }
@@ -775,7 +770,7 @@ CudfNestedLoopJoinNode::CudfNestedLoopJoinNode(
       joinCondition_(std::move(joinCondition)),
       sources_{std::move(probeSource), std::move(buildSource)},
       outputType_(std::move(outputType)) {
-  const auto unsupported = unsupportedReason(joinType_, joinCondition_);
+  const auto unsupported = unsupportedReason(joinType_);
   VELOX_USER_CHECK(!unsupported.has_value(), "{}", unsupported.value_or(""));
 }
 

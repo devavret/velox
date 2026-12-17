@@ -417,7 +417,7 @@ struct NestedLoopJoinDefinition {
   using CudfNode = CudfNestedLoopJoinNode;
 
   static std::optional<std::string> unsupportedReason(const CoreNode& node) {
-    return CudfNode::unsupportedReason(node.joinType(), node.joinCondition());
+    return CudfNode::unsupportedReason(node.joinType());
   }
 
   static std::shared_ptr<const CudfNode> lower(
