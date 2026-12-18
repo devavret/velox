@@ -20,6 +20,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace facebook::velox::cudf_velox {
@@ -146,10 +147,14 @@ std::optional<std::string> unsupportedReasonForSession(
 
 /// Returns the traits that 'node' declares, as a CudfPlanNode, a local
 /// boundary node or through a registered descriptor. Returns std::nullopt for
-/// any other node.
+/// any other node. Throws if the traits do not have one input per source.
 std::optional<CudfPlanNodeTraits> customCudfPlanNodeTraits(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx);
+
+/// Returns what an exchange with 'transport' produces and what a partitioned
+/// output with 'transport' takes. 'transport' is a core::TransportKind value.
+VectorRepresentation transportRepresentation(std::string_view transport);
 
 /// Returns 'node' over 'sources', or 'node' itself when the sources are
 /// unchanged. Throws if a source does not have the type of the source it

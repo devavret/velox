@@ -33,13 +33,10 @@ namespace {
 
 using detail::isExactly;
 
-// Where a plan node runs.
-enum class Mode { kCpu, kGpu };
-
 struct RewriteResult {
   core::PlanNodePtr node;
-  Mode mode;
-  bool hasOutput{true};
+  // What 'node' produces. Empty for a terminal sink.
+  std::optional<VectorRepresentation> output;
 };
 
 struct RebuildContext : public core::PlanNodeVisitorContext {
@@ -509,21 +506,19 @@ class Rewriter {
           }
         };
     collect(root);
-    auto result = rewriteNode(
-        root,
-        config_.taskOutput == VectorRepresentation::kCudf ? Mode::kGpu
-                                                          : Mode::kCpu);
+    auto result = rewriteNode(root, config_.taskOutput);
     validateCudfPlan(result.node, *queryCtx_, config_.taskOutput);
     return result.node;
   }
 
  private:
-  RewriteResult rewriteNode(const core::PlanNodePtr& node, Mode requestedMode) {
+  RewriteResult rewriteNode(
+      const core::PlanNodePtr& node,
+      VectorRepresentation requested) {
     auto result = rewriteImpl(node);
-    if (result.hasOutput && result.mode != requestedMode) {
-      result.node =
-          addBoundary(std::move(result.node), result.mode, requestedMode);
-      result.mode = requestedMode;
+    if (result.output.has_value() && *result.output != requested) {
+      result.node = addBoundary(std::move(result.node), requested);
+      result.output = requested;
     }
     return result;
   }
@@ -539,50 +534,37 @@ class Rewriter {
         "FixedPoint is not supported by the cuDF plan rewriter: {}",
         node->id());
     if (auto traits = detail::customCudfPlanNodeTraits(node, *queryCtx_)) {
-      VELOX_USER_CHECK_EQ(
-          traits->inputs.size(),
-          node->sources().size(),
-          "Incorrect input contract for {} ({})",
-          node->name(),
-          node->id());
       std::vector<core::PlanNodePtr> sources;
       for (size_t i = 0; i < traits->inputs.size(); ++i) {
-        sources.push_back(rewriteNode(
-                              node->sources()[i],
-                              traits->inputs[i] == VectorRepresentation::kCudf
-                                  ? Mode::kGpu
-                                  : Mode::kCpu)
-                              .node);
+        sources.push_back(
+            rewriteNode(node->sources()[i], traits->inputs[i]).node);
       }
       return {
           detail::rebuildCustomCudfPlanNode(node, std::move(sources)),
-          traits->output == VectorRepresentation::kCudf ? Mode::kGpu
-                                                        : Mode::kCpu,
-          traits->output.has_value()};
+          traits->output};
     }
 
     if (auto output =
             std::dynamic_pointer_cast<const core::PartitionedOutputNode>(
                 node)) {
-      const auto inputMode =
-          output->transportKind() == core::TransportKind::kUcx ? Mode::kGpu
-                                                               : Mode::kCpu;
-      auto source = rewriteNode(output->sources()[0], inputMode);
+      auto source = rewriteNode(
+          output->sources()[0],
+          detail::transportRepresentation(output->transportKind()));
       return {
           source.node == output->sources()[0]
               ? node
               : rebuildCpuNode(node, {source.node}),
-          inputMode,
-          false};
+          std::nullopt};
     }
 
     if (auto exchange =
             std::dynamic_pointer_cast<const core::ExchangeNode>(node)) {
-      const bool device =
-          exchange->transportKind() == core::TransportKind::kUcx;
+      const bool producesCudf =
+          detail::transportRepresentation(exchange->transportKind()) ==
+          VectorRepresentation::kCudf;
       if (auto merge =
               std::dynamic_pointer_cast<const core::MergeExchangeNode>(node);
-          device && merge) {
+          producesCudf && merge) {
         // Preserve the exchange ID used by remote splits. UCX multiplexes its
         // inputs, so the ordering guarantee is an explicit physical sort.
         auto source = core::ExchangeNode::Builder(*exchange).build();
@@ -593,16 +575,16 @@ class Rewriter {
                 merge->sortingKeys(),
                 merge->sortingOrders(),
                 false),
-            Mode::kGpu};
+            VectorRepresentation::kCudf};
       }
-      if (device) {
-        return {node, Mode::kGpu};
+      if (producesCudf) {
+        return {node, VectorRepresentation::kCudf};
       }
       checkCpuFallback(
           node,
           fmt::format(
               "Exchange transport is not UCX: {}", exchange->transportKind()));
-      return {node, Mode::kCpu};
+      return {node, VectorRepresentation::kVelox};
     }
 
     if (auto scan =
@@ -612,14 +594,14 @@ class Rewriter {
         // its catalog, not from the query config.
         checkTableScanReadsOnCpu(
             *scan, tableScanCannotReadReason(*scan, *queryCtx_));
-        return {node, Mode::kCpu};
+        return {node, VectorRepresentation::kVelox};
       }
       std::string reason;
       if (isGpuTableScan(*scan, *queryCtx_, &reason)) {
-        return {node, Mode::kGpu};
+        return {node, VectorRepresentation::kCudf};
       }
       checkCpuFallback(node, reason);
-      return {node, Mode::kCpu};
+      return {node, VectorRepresentation::kVelox};
     }
 
     if (!gpuEnabled()) {
@@ -650,14 +632,15 @@ class Rewriter {
     }
     // The sources are rewritten only now, when it is known that they have to
     // produce cuDF vectors.
-    auto sources = rewriteChildren(node->sources(), Mode::kGpu);
+    auto sources =
+        rewriteChildren(node->sources(), VectorRepresentation::kCudf);
     if (detail::findCudfPlanNodeLowering(node)->concatFirstSource) {
       sources[0] = addBatchConcat(
           newId(node->id() + "_batch_concat"), std::move(sources[0]));
     }
     return {
         detail::rebuildCustomCudfPlanNode(lowered.cudfNode, std::move(sources)),
-        Mode::kGpu};
+        VectorRepresentation::kCudf};
   }
 
   RewriteResult rewriteFilterProject(
@@ -692,19 +675,21 @@ class Rewriter {
         return {
             detail::rebuildCustomCudfPlanNode(
                 lowered.cudfNode,
-                {rewriteNode(filter->sources()[0], Mode::kGpu).node}),
-            Mode::kGpu};
+                {rewriteNode(filter->sources()[0], VectorRepresentation::kCudf)
+                     .node}),
+            VectorRepresentation::kCudf};
       }
       reason = std::move(lowered.unsupportedReason);
     }
     checkCpuFallback(project, *reason);
-    auto filterSources = rewriteChildren(filter->sources(), Mode::kCpu);
+    auto filterSources =
+        rewriteChildren(filter->sources(), VectorRepresentation::kVelox);
     if (filterSources == filter->sources()) {
-      return {project, Mode::kCpu};
+      return {project, VectorRepresentation::kVelox};
     }
     return {
         rebuildCpuNode(project, {rebuildCpuNode(filter, filterSources)}),
-        Mode::kCpu};
+        VectorRepresentation::kVelox};
   }
 
   core::PlanNodePtr addBatchConcat(
@@ -729,13 +714,14 @@ class Rewriter {
     for (size_t i = 0; i < node->sources().size(); ++i) {
       const auto& source = node->sources()[i];
       newSources.push_back(
-          isIndexLookupSource(*node, i) ? source
-                                        : rewriteNode(source, Mode::kCpu).node);
+          isIndexLookupSource(*node, i)
+              ? source
+              : rewriteNode(source, VectorRepresentation::kVelox).node);
     }
     if (newSources == node->sources()) {
-      return {node, Mode::kCpu};
+      return {node, VectorRepresentation::kVelox};
     }
-    return {rebuildCpuNode(node, newSources), Mode::kCpu};
+    return {rebuildCpuNode(node, newSources), VectorRepresentation::kVelox};
   }
 
   static core::PlanNodePtr rebuildCpuNode(
@@ -753,11 +739,11 @@ class Rewriter {
 
   std::vector<core::PlanNodePtr> rewriteChildren(
       const std::vector<core::PlanNodePtr>& sources,
-      Mode consumerMode) {
+      VectorRepresentation requested) {
     std::vector<core::PlanNodePtr> result;
     result.reserve(sources.size());
     for (const auto& source : sources) {
-      result.push_back(rewriteNode(source, consumerMode).node);
+      result.push_back(rewriteNode(source, requested).node);
     }
     return result;
   }
@@ -790,15 +776,18 @@ class Rewriter {
     return id;
   }
 
-  core::PlanNodePtr addBoundary(core::PlanNodePtr node, Mode from, Mode to) {
-    VELOX_CHECK(from != to);
+  // Converts the output of 'node' to 'to'. 'node' produces the other
+  // representation.
+  core::PlanNodePtr addBoundary(
+      core::PlanNodePtr node,
+      VectorRepresentation to) {
     VELOX_USER_CHECK(
         isTypeSupportedByCudf(node->outputType()),
         "Cannot convert {} ({}) across a cuDF boundary: {}",
         node->name(),
         node->id(),
         node->outputType()->toString());
-    if (to == Mode::kCpu) {
+    if (to == VectorRepresentation::kVelox) {
       return std::make_shared<CudfToVeloxNode>(
           newId(node->id() + "_to_velox"), std::move(node));
     }

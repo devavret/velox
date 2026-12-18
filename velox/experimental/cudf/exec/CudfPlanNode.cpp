@@ -350,6 +350,18 @@ CudfPlanNodeTraits deviceTraits(size_t sources) {
       std::vector<VectorRepresentation>(sources, VectorRepresentation::kCudf),
       VectorRepresentation::kCudf};
 }
+
+// Throws unless 'traits' has one input per source of 'node'.
+void checkInputContract(
+    const CudfPlanNodeTraits& traits,
+    const core::PlanNode& node) {
+  VELOX_USER_CHECK_EQ(
+      traits.inputs.size(),
+      node.sources().size(),
+      "Incorrect input contract for {} ({})",
+      node.name(),
+      node.id());
+}
 } // namespace
 
 void registerCudfPlanNodeDescriptor(std::string name, Descriptor descriptor) {
@@ -1318,36 +1330,43 @@ std::optional<std::string> unsupportedReasonForSession(
 std::optional<CudfPlanNodeTraits> customCudfPlanNodeTraits(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx) {
+  std::optional<CudfPlanNodeTraits> traits;
   if (auto* physical = dynamic_cast<const CudfPlanNode*>(node.get())) {
-    return physical->cudfTraits();
-  }
-  if (dynamic_cast<const CudfLocalPartitionNode*>(node.get()) ||
+    traits = physical->cudfTraits();
+  } else if (
+      dynamic_cast<const CudfLocalPartitionNode*>(node.get()) ||
       dynamic_cast<const CudfLocalMergeNode*>(node.get())) {
-    return deviceTraits(node->sources().size());
+    traits = deviceTraits(node->sources().size());
+  } else if (auto descriptor = findDescriptor(*node)) {
+    traits = descriptor->traits(*node, queryCtx);
   }
-  if (auto descriptor = findDescriptor(*node)) {
-    return descriptor->traits(*node, queryCtx);
+  if (traits.has_value()) {
+    checkInputContract(*traits, *node);
   }
-  return std::nullopt;
+  return traits;
+}
+
+VectorRepresentation transportRepresentation(std::string_view transport) {
+  return transport == core::TransportKind::kUcx ? VectorRepresentation::kCudf
+                                                : VectorRepresentation::kVelox;
 }
 
 namespace {
 
-// Returns the traits of 'node'. For a core plan node that declares none, a
-// GPU table scan and a UCX exchange produce cuDF vectors, a UCX partitioned
-// output takes them, and any other node takes and produces Velox vectors.
-CudfPlanNodeTraits cudfPlanNodeTraits(
+// Returns the traits of a core plan node that declares none: a GPU table scan
+// and a UCX exchange produce cuDF vectors, a UCX partitioned output takes
+// them, and any other node takes and produces Velox vectors.
+CudfPlanNodeTraits coreNodeTraits(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx) {
-  if (auto traits = customCudfPlanNodeTraits(node, queryCtx)) {
-    return *traits;
-  }
   if (auto* scan = dynamic_cast<const core::TableScanNode*>(node.get());
       scan && isGpuTableScan(*scan, queryCtx, /*reason=*/nullptr)) {
     return deviceTraits(0);
   }
   if (auto* exchange = dynamic_cast<const core::ExchangeNode*>(node.get());
-      exchange && exchange->transportKind() == core::TransportKind::kUcx) {
+      exchange &&
+      transportRepresentation(exchange->transportKind()) ==
+          VectorRepresentation::kCudf) {
     VELOX_USER_CHECK(
         !node->is<core::MergeExchangeNode>(),
         "UCX merge exchange requires an explicit Exchange and CudfOrderBy");
@@ -1355,16 +1374,26 @@ CudfPlanNodeTraits cudfPlanNodeTraits(
   }
   if (auto* output =
           dynamic_cast<const core::PartitionedOutputNode*>(node.get())) {
-    return {
-        {output->transportKind() == core::TransportKind::kUcx
-             ? VectorRepresentation::kCudf
-             : VectorRepresentation::kVelox},
-        {}};
+    return {{transportRepresentation(output->transportKind())}, {}};
   }
   return {
       std::vector<VectorRepresentation>(
           node->sources().size(), VectorRepresentation::kVelox),
       VectorRepresentation::kVelox};
+}
+
+// Returns the traits of 'node': the ones it declares, or else the ones of its
+// core class. A subclass of a core node can have other sources than the core
+// class, so the traits of a core class are checked against the node too.
+CudfPlanNodeTraits cudfPlanNodeTraits(
+    const core::PlanNodePtr& node,
+    const core::QueryCtx& queryCtx) {
+  if (auto traits = customCudfPlanNodeTraits(node, queryCtx)) {
+    return *traits;
+  }
+  auto traits = coreNodeTraits(node, queryCtx);
+  checkInputContract(traits, *node);
+  return traits;
 }
 
 } // namespace
@@ -1432,12 +1461,6 @@ void validateCudfPlan(
         "Duplicate plan node ID: {}",
         node->id());
     const auto traits = cudf_velox::detail::cudfPlanNodeTraits(node, queryCtx);
-    VELOX_USER_CHECK_EQ(
-        traits.inputs.size(),
-        node->sources().size(),
-        "Incorrect input contract for {} ({})",
-        node->name(),
-        node->id());
     for (size_t i = 0; i < traits.inputs.size(); ++i) {
       const auto& source = node->sources()[i];
       if (isIndexLookupSource(*node, i)) {

@@ -72,6 +72,24 @@ class AppNode : public core::PlanNode {
   const CudfPlanNodeTraits traits_;
 };
 
+// Represents an application-owned subclass of a core exchange that reads a
+// source, which a core exchange does not have.
+class ExchangeWithSourceNode : public core::ExchangeNode {
+ public:
+  ExchangeWithSourceNode(
+      const core::PlanNodeId& id,
+      core::ShuffleOptions shuffleOptions,
+      core::PlanNodePtr source)
+      : ExchangeNode(id, source->outputType(), std::move(shuffleOptions)),
+        sources_{std::move(source)} {}
+  const std::vector<core::PlanNodePtr>& sources() const override {
+    return sources_;
+  }
+
+ private:
+  const std::vector<core::PlanNodePtr> sources_;
+};
+
 // Represents a partition function that cuDF does not implement.
 class AppPartitionFunctionSpec : public core::PartitionFunctionSpec {
  public:
@@ -1652,6 +1670,15 @@ TEST_F(PhysicalPlanTest, brokenPlansAreRejected) {
   expectRejected(
       appNode("no-inputs", {values()}, {{}, Kind::kVelox}),
       "Incorrect input contract for AppForward (no-inputs)");
+
+  // The contract of a core class is checked against a subclass as well.
+  expectRejected(
+      std::make_shared<ExchangeWithSourceNode>(
+          "exchange-with-source",
+          core::ShuffleOptions{
+              .transportKind = std::string{core::TransportKind::kUcx}},
+          values()),
+      "Incorrect input contract for Exchange (exchange-with-source)");
 }
 
 TEST_F(PhysicalPlanTest, unsupportedColumnsCanBeRemovedBeforeGpuExecution) {
