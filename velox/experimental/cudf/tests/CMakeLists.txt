@@ -282,6 +282,7 @@ velox_add_cudf_test(
     ${CUDF_TEST_DEFAULT_LIBS}
     velox_cudf_exec_test_lib
     velox_cudf_hive_connector
+    velox_cudf_iceberg_connector
     velox_custom_types_for_testing
     velox_dwio_parquet_reader
     velox_dwio_parquet_writer
