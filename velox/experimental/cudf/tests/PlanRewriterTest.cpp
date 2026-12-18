@@ -708,7 +708,7 @@ class HostFilterDescriptor final : public CudfPlanNodeDescriptor {
 
   CudfPlanNodeTraits traits(const core::PlanNode&, const core::QueryCtx&)
       const override {
-    return {{InputRepresentation::kVelox}, VectorRepresentation::kVelox, {}};
+    return {{VectorRepresentation::kVelox}, VectorRepresentation::kVelox};
   }
 
   core::PlanNodePtr withSources(

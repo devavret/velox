@@ -347,9 +347,8 @@ bool supportsRankKey(const TypePtr& type, bool sortingKey) {
 
 CudfPlanNodeTraits deviceTraits(size_t sources) {
   return {
-      std::vector<InputRepresentation>(sources, InputRepresentation::kCudf),
-      VectorRepresentation::kCudf,
-      {}};
+      std::vector<VectorRepresentation>(sources, VectorRepresentation::kCudf),
+      VectorRepresentation::kCudf};
 }
 } // namespace
 
@@ -1358,16 +1357,14 @@ CudfPlanNodeTraits cudfPlanNodeTraits(
           dynamic_cast<const core::PartitionedOutputNode*>(node.get())) {
     return {
         {output->transportKind() == core::TransportKind::kUcx
-             ? InputRepresentation::kCudf
-             : InputRepresentation::kVelox},
-        {},
+             ? VectorRepresentation::kCudf
+             : VectorRepresentation::kVelox},
         {}};
   }
   return {
-      std::vector<InputRepresentation>(
-          node->sources().size(), InputRepresentation::kVelox),
-      VectorRepresentation::kVelox,
-      {}};
+      std::vector<VectorRepresentation>(
+          node->sources().size(), VectorRepresentation::kVelox),
+      VectorRepresentation::kVelox};
 }
 
 } // namespace
@@ -1441,10 +1438,6 @@ void validateCudfPlan(
         "Incorrect input contract for {} ({})",
         node->name(),
         node->id());
-    VELOX_USER_CHECK(
-        !(traits.output && traits.outputSource),
-        "Output contract must be fixed or source-preserving, not both");
-    std::vector<Output> outputs;
     for (size_t i = 0; i < traits.inputs.size(); ++i) {
       const auto& source = node->sources()[i];
       if (isIndexLookupSource(*node, i)) {
@@ -1454,7 +1447,6 @@ void validateCudfPlan(
             ids.insert(source->id()).second,
             "Duplicate plan node ID: {}",
             source->id());
-        outputs.push_back(VectorRepresentation::kVelox);
         continue;
       }
       auto output = visit(source);
@@ -1462,16 +1454,13 @@ void validateCudfPlan(
           output.has_value(), "A terminal sink cannot feed another node");
       const auto need = traits.inputs[i];
       VELOX_USER_CHECK(
-          need == InputRepresentation::kEither ||
-              (need == InputRepresentation::kCudf) ==
-                  (*output == VectorRepresentation::kCudf),
+          need == *output,
           "Vector representation mismatch at source {} of {} ({}): node takes {} vectors, source produces {} vectors",
           i,
           node->name(),
           node->id(),
-          need == InputRepresentation::kCudf ? "cuDF" : "Velox",
+          need == VectorRepresentation::kCudf ? "cuDF" : "Velox",
           *output == VectorRepresentation::kCudf ? "cuDF" : "Velox");
-      outputs.push_back(output);
     }
     if (dynamic_cast<const CudfFromVeloxNode*>(node.get()) ||
         dynamic_cast<const CudfToVeloxNode*>(node.get())) {
@@ -1488,15 +1477,6 @@ void validateCudfPlan(
           node->name(),
           node->id(),
           *reason);
-    }
-    if (traits.outputSource) {
-      VELOX_USER_CHECK_LT(
-          *traits.outputSource,
-          outputs.size(),
-          "Output source of {} ({}) must be one of its sources",
-          node->name(),
-          node->id());
-      return outputs[*traits.outputSource];
     }
     return traits.output;
   };

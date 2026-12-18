@@ -39,7 +39,6 @@ namespace {
 using exec::test::AssertQueryBuilder;
 using exec::test::PlanBuilder;
 using Kind = VectorRepresentation;
-using Need = InputRepresentation;
 
 // Represents an application-owned node, with no cuDF base class.
 class AppNode : public core::PlanNode {
@@ -146,7 +145,7 @@ class ForwardOperator : public exec::Operator {
       int32_t id,
       exec::DriverCtx* ctx,
       const core::PlanNodePtr& node,
-      Need input)
+      Kind input)
       : Operator(ctx, node->outputType(), id, node->id(), "AppForward"),
         expectedInput_(input) {}
   bool needsInput() const override {
@@ -154,9 +153,7 @@ class ForwardOperator : public exec::Operator {
   }
   void addInput(RowVectorPtr input) override {
     const bool device = dynamic_cast<CudfVector*>(input.get()) != nullptr;
-    VELOX_CHECK(
-        expectedInput_ == Need::kEither ||
-        (expectedInput_ == Need::kCudf) == device);
+    VELOX_CHECK_EQ(expectedInput_ == Kind::kCudf, device);
     pending_ = std::move(input);
   }
   RowVectorPtr getOutput() override {
@@ -178,7 +175,7 @@ class ForwardOperator : public exec::Operator {
   }
 
  private:
-  const Need expectedInput_;
+  const Kind expectedInput_;
   RowVectorPtr pending_;
   bool done_{false};
 };
@@ -194,7 +191,7 @@ class AppTranslator : public exec::Operator::PlanNodeTranslator {
           id, ctx, node, app->traits().inputs.at(0));
     }
     if (dynamic_cast<const NativeGpuNode*>(node.get())) {
-      return std::make_unique<ForwardOperator>(id, ctx, node, Need::kCudf);
+      return std::make_unique<ForwardOperator>(id, ctx, node, Kind::kCudf);
     }
     return nullptr;
   }
@@ -238,19 +235,13 @@ class PhysicalPlanTest : public exec::test::OperatorTestBase {
   core::PlanNodePtr values() {
     return PlanBuilder().values({input_}).planNode();
   }
-  core::PlanNodePtr app(
-      core::PlanNodePtr source,
-      Need input,
-      std::optional<Kind> output,
-      bool preserve = false) {
+  core::PlanNodePtr
+  app(core::PlanNodePtr source, Kind input, std::optional<Kind> output) {
     return std::make_shared<AppNode>(
         "app",
         std::vector<core::PlanNodePtr>{source},
         source->outputType(),
-        CudfPlanNodeTraits{
-            {input},
-            output,
-            preserve ? std::optional<size_t>{0} : std::nullopt});
+        CudfPlanNodeTraits{{input}, output});
   }
   size_t count(const core::PlanNodePtr& node, std::string_view name) {
     size_t result = node->name() == name;
@@ -272,7 +263,7 @@ TEST_F(PhysicalPlanTest, validationChecksRepresentations) {
   // A descriptor-backed node between explicit conversions validates and runs.
   auto upload = std::make_shared<CudfFromVeloxNode>("upload", values());
   auto plan = std::make_shared<CudfToVeloxNode>(
-      "download", app(upload, Need::kCudf, Kind::kCudf));
+      "download", app(upload, Kind::kCudf, Kind::kCudf));
   validateCudfPlan(plan, *queryCtx_);
   check(plan, input_);
 
@@ -431,7 +422,7 @@ TEST_F(PhysicalPlanTest, conversionsRejectUnsupportedTypes) {
   // The node of the application produces cuDF vectors, and the task needs
   // Velox vectors.
   VELOX_ASSERT_USER_THROW(
-      rewrite(app(values, Need::kVelox, Kind::kCudf)),
+      rewrite(app(values, Kind::kVelox, Kind::kCudf)),
       "(app) across a cuDF boundary");
 }
 
@@ -1519,7 +1510,7 @@ TEST_F(PhysicalPlanTest, cudfMaxDriversLimitsGpuPipelines) {
 }
 
 TEST_F(PhysicalPlanTest, externalDeviceNodeGetsConversionsAndExecutes) {
-  auto original = app(values(), Need::kCudf, Kind::kCudf);
+  auto original = app(values(), Kind::kCudf, Kind::kCudf);
   auto physical = rewrite(original);
   EXPECT_EQ(count(physical, "CudfFromVelox"), 1);
   EXPECT_EQ(count(physical, "CudfToVelox"), 1);
@@ -1540,7 +1531,7 @@ TEST_F(PhysicalPlanTest, externalHostNodePreservesGpuRegions) {
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   auto source =
       PlanBuilder(ids).values({input_}).project({"k + 1 AS k"}).planNode();
-  auto middle = app(source, Need::kVelox, Kind::kVelox);
+  auto middle = app(source, Kind::kVelox, Kind::kVelox);
   auto plan = PlanBuilder(middle, ids).orderBy({"k"}, false).planNode();
   auto physical = rewrite(plan);
   EXPECT_EQ(count(physical, "CudfFromVelox"), 2);
@@ -1550,18 +1541,7 @@ TEST_F(PhysicalPlanTest, externalHostNodePreservesGpuRegions) {
   check(physical, makeRowVector({"k"}, {makeFlatVector<int64_t>({2, 3, 4})}));
 }
 
-TEST_F(PhysicalPlanTest, representationPreservingNodeDoesNotForceConversion) {
-  for (bool gpu : {false, true}) {
-    auto source = gpu ? PlanBuilder().values({input_}).project({"k"}).planNode()
-                      : values();
-    auto physical = rewrite(app(source, Need::kEither, {}, true));
-    EXPECT_EQ(count(physical, "CudfFromVelox"), gpu ? 1 : 0);
-    EXPECT_EQ(count(physical, "CudfToVelox"), gpu ? 1 : 0);
-    check(physical, input_);
-  }
-}
-
-TEST_F(PhysicalPlanTest, perSourceContractsAndSelectedOutputSource) {
+TEST_F(PhysicalPlanTest, perSourceContracts) {
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   auto left = PlanBuilder(ids).values({input_}).project({"k"}).planNode();
   auto right = PlanBuilder(ids).values({input_}).planNode();
@@ -1569,7 +1549,7 @@ TEST_F(PhysicalPlanTest, perSourceContractsAndSelectedOutputSource) {
       "multi",
       std::vector<core::PlanNodePtr>{left, right},
       input_->rowType(),
-      CudfPlanNodeTraits{{Need::kEither, Need::kVelox}, {}, 0});
+      CudfPlanNodeTraits{{Kind::kCudf, Kind::kVelox}, Kind::kCudf});
   auto physical = rewrite(node, Kind::kCudf);
   EXPECT_EQ(physical->sources()[0]->name(), "CudfFilterProject");
   EXPECT_EQ(physical->sources()[1], right);
@@ -1581,14 +1561,14 @@ TEST_F(PhysicalPlanTest, sourceAndSinkContracts) {
       "gpu-source",
       std::vector<core::PlanNodePtr>{},
       input_->rowType(),
-      CudfPlanNodeTraits{{}, Kind::kCudf, {}});
+      CudfPlanNodeTraits{{}, Kind::kCudf});
   EXPECT_EQ(rewrite(source)->name(), "CudfToVelox");
   EXPECT_EQ(rewrite(source, Kind::kCudf), source);
   auto sink = std::make_shared<AppNode>(
       "sink",
       std::vector<core::PlanNodePtr>{values()},
       input_->rowType(),
-      CudfPlanNodeTraits{{Need::kCudf}, {}, {}});
+      CudfPlanNodeTraits{{Kind::kCudf}, {}});
   auto physical = rewrite(sink);
   EXPECT_EQ(physical->name(), "AppForward");
   EXPECT_EQ(physical->sources()[0]->name(), "CudfFromVelox");
@@ -1600,7 +1580,7 @@ TEST_F(PhysicalPlanTest, badRebuilderCannotDiscardRewrittenSources) {
   registerCudfPlanNodeDescriptor(
       "app-test", std::make_shared<AppDescriptor>(true));
   VELOX_ASSERT_THROW(
-      rewrite(app(values(), Need::kCudf, Kind::kCudf)),
+      rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
       "did not install the rewritten sources");
 }
 
@@ -1620,7 +1600,7 @@ TEST_F(PhysicalPlanTest, badRebuilderCannotChangeOutputSchema) {
   registerCudfPlanNodeDescriptor(
       "app-test", std::make_shared<AppDescriptor>(false, true));
   VELOX_ASSERT_THROW(
-      rewrite(app(values(), Need::kCudf, Kind::kCudf)),
+      rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
       "must preserve its output schema");
 }
 
@@ -1629,7 +1609,7 @@ TEST_F(PhysicalPlanTest, badRebuilderCannotChangeId) {
   registerCudfPlanNodeDescriptor(
       "app-test", std::make_shared<AppDescriptor>(false, false, true));
   VELOX_ASSERT_USER_THROW(
-      rewrite(app(values(), Need::kCudf, Kind::kCudf)),
+      rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
       "Rebuilding AppForward must preserve its ID");
 }
 
@@ -1664,20 +1644,14 @@ TEST_F(PhysicalPlanTest, brokenPlansAreRejected) {
       "Duplicate plan node ID: same");
 
   // A node with no output cannot be the source of another node.
-  auto sink = appNode("sink", {values()}, {{Need::kVelox}, {}, {}});
+  auto sink = appNode("sink", {values()}, {{Kind::kVelox}, {}});
   expectRejected(
-      appNode("consumer", {sink}, {{Need::kVelox}, Kind::kVelox, {}}),
+      appNode("consumer", {sink}, {{Kind::kVelox}, Kind::kVelox}),
       "A terminal sink cannot feed another node");
 
   expectRejected(
-      appNode("no-inputs", {values()}, {{}, Kind::kVelox, {}}),
+      appNode("no-inputs", {values()}, {{}, Kind::kVelox}),
       "Incorrect input contract for AppForward (no-inputs)");
-  expectRejected(
-      appNode("both", {values()}, {{Need::kVelox}, Kind::kVelox, 0}),
-      "Output contract must be fixed or source-preserving, not both");
-  expectRejected(
-      appNode("out-of-range", {values()}, {{Need::kEither}, {}, 3}),
-      "Output source of AppForward (out-of-range) must be one of its sources");
 }
 
 TEST_F(PhysicalPlanTest, unsupportedColumnsCanBeRemovedBeforeGpuExecution) {

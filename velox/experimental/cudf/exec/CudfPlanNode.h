@@ -24,25 +24,17 @@
 
 namespace facebook::velox::cudf_velox {
 
-/// The kind of vectors a plan node produces: Velox vectors in host memory or
-/// cuDF vectors in GPU memory.
+/// The kind of vectors a plan node takes or produces: Velox vectors in host
+/// memory or cuDF vectors in GPU memory.
 enum class VectorRepresentation { kVelox, kCudf };
 
-/// The kind of vectors a plan node takes from one source. kEither is for a
-/// node that passes its input through without reading it.
-enum class InputRepresentation { kVelox, kCudf, kEither };
-
 /// Describes the implementation selected by a physical node, independently
-/// of whether its operator launches GPU kernels. Exactly one output form is
-/// used: a fixed representation, an input to preserve, or neither for a sink.
+/// of whether its operator launches GPU kernels.
 struct CudfPlanNodeTraits {
   /// What the node takes from each source, in source order.
-  std::vector<InputRepresentation> inputs;
-  /// What the node produces, when that does not depend on its sources.
+  std::vector<VectorRepresentation> inputs;
+  /// What the node produces. Empty for a terminal sink.
   std::optional<VectorRepresentation> output;
-  /// Index of the source whose representation the node produces, for a node
-  /// that passes its input through.
-  std::optional<size_t> outputSource;
 };
 
 /// Base class of plan nodes that run cuDF operators. Applications may also

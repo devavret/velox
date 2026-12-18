@@ -149,9 +149,8 @@ not register automatic GPU replacement rules for application nodes.
 Implement `CudfPlanNode`, or register a named `CudfPlanNodeDescriptor` for a
 class owned by another library. Its contract declares:
 
-- One input requirement per source: Velox, cuDF, or either representation.
-- A fixed output representation, an `outputSource` whose representation is
-  preserved, or neither for a terminal sink.
+- One input requirement per source: Velox vectors or cuDF vectors.
+- The output representation, or none for a terminal sink.
 - A rebuilding method that installs new sources while preserving the operation,
   node ID, dynamic type, and output schema. Each new source has the type of
   the source it replaces; a node over other input types is built as a new node.
@@ -161,15 +160,8 @@ and producing device vectors, declares:
 
 ```cpp
 return CudfPlanNodeTraits{
-    {InputRepresentation::kCudf, InputRepresentation::kVelox},
-    VectorRepresentation::kCudf,
-    {}};
-```
-
-A representation-preserving unary implementation declares:
-
-```cpp
-return CudfPlanNodeTraits{{InputRepresentation::kEither}, {}, 0};
+    {VectorRepresentation::kCudf, VectorRepresentation::kVelox},
+    VectorRepresentation::kCudf};
 ```
 
 The compatibility rewriter uses these contracts to insert `CudfFromVeloxNode`

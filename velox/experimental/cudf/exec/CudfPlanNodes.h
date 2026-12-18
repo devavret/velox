@@ -24,7 +24,7 @@ namespace facebook::velox::cudf_velox {
 class CudfUnaryPlanNode : public CudfPlanNode {
  public:
   CudfPlanNodeTraits cudfTraits() const override {
-    return {{InputRepresentation::kCudf}, VectorRepresentation::kCudf, {}};
+    return {{VectorRepresentation::kCudf}, VectorRepresentation::kCudf};
   }
 
   const RowTypePtr& outputType() const override {
@@ -243,9 +243,8 @@ class CudfHashJoinNode : public CudfPlanNode {
 
   CudfPlanNodeTraits cudfTraits() const override {
     return {
-        {InputRepresentation::kCudf, InputRepresentation::kCudf},
-        VectorRepresentation::kCudf,
-        {}};
+        {VectorRepresentation::kCudf, VectorRepresentation::kCudf},
+        VectorRepresentation::kCudf};
   }
 
   /// Whether cuDF can evaluate the join filter, and as a cuDF AST if
@@ -365,9 +364,8 @@ class CudfNestedLoopJoinNode : public CudfPlanNode {
 
   CudfPlanNodeTraits cudfTraits() const override {
     return {
-        {InputRepresentation::kCudf, InputRepresentation::kCudf},
-        VectorRepresentation::kCudf,
-        {}};
+        {VectorRepresentation::kCudf, VectorRepresentation::kCudf},
+        VectorRepresentation::kCudf};
   }
 
   /// Whether cuDF can evaluate the join condition.
@@ -1013,7 +1011,7 @@ class CudfFromVeloxNode : public CudfPlanNode {
   }
 
   CudfPlanNodeTraits cudfTraits() const override {
-    return {{InputRepresentation::kVelox}, VectorRepresentation::kCudf, {}};
+    return {{VectorRepresentation::kVelox}, VectorRepresentation::kCudf};
   }
 
   core::PlanNodePtr withSources(
@@ -1045,7 +1043,7 @@ class CudfToVeloxNode : public CudfPlanNode {
   }
 
   CudfPlanNodeTraits cudfTraits() const override {
-    return {{InputRepresentation::kCudf}, VectorRepresentation::kVelox, {}};
+    return {{VectorRepresentation::kCudf}, VectorRepresentation::kVelox};
   }
 
   core::PlanNodePtr withSources(

@@ -545,36 +545,20 @@ class Rewriter {
           "Incorrect input contract for {} ({})",
           node->name(),
           node->id());
-      VELOX_USER_CHECK(
-          !(traits->output && traits->outputSource),
-          "Output contract must be fixed or source-preserving, not both");
       std::vector<core::PlanNodePtr> sources;
-      std::vector<Mode> modes;
       for (size_t i = 0; i < traits->inputs.size(); ++i) {
-        const auto need = traits->inputs[i];
-        auto child = need == InputRepresentation::kEither
-            ? rewriteImpl(node->sources()[i])
-            : rewriteNode(
-                  node->sources()[i],
-                  need == InputRepresentation::kCudf ? Mode::kGpu : Mode::kCpu);
-        sources.push_back(std::move(child.node));
-        modes.push_back(child.mode);
-      }
-      auto mode = traits->output == VectorRepresentation::kCudf ? Mode::kGpu
-                                                                : Mode::kCpu;
-      if (traits->outputSource) {
-        VELOX_USER_CHECK_LT(
-            *traits->outputSource,
-            modes.size(),
-            "Output source of {} ({}) must be one of its sources",
-            node->name(),
-            node->id());
-        mode = modes[*traits->outputSource];
+        sources.push_back(rewriteNode(
+                              node->sources()[i],
+                              traits->inputs[i] == VectorRepresentation::kCudf
+                                  ? Mode::kGpu
+                                  : Mode::kCpu)
+                              .node);
       }
       return {
           detail::rebuildCustomCudfPlanNode(node, std::move(sources)),
-          mode,
-          traits->output.has_value() || traits->outputSource.has_value()};
+          traits->output == VectorRepresentation::kCudf ? Mode::kGpu
+                                                        : Mode::kCpu,
+          traits->output.has_value()};
     }
 
     if (auto output =
