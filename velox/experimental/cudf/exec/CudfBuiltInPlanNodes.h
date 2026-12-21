@@ -768,6 +768,12 @@ class CudfLocalPartitionNode final : public core::LocalPartitionNode {
     return "CudfLocalPartition";
   }
 
+  /// Returns false. The core base class supports barriers, but
+  /// CudfLocalPartition does not implement startDrain().
+  bool supportsBarrier() const override {
+    return false;
+  }
+
   /// Throws, like CudfPlanNode::serialize(). The core base class would write
   /// its fields under a name that has no deserializer.
   folly::dynamic serialize() const override {

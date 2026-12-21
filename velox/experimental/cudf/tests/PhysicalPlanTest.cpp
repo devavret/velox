@@ -1144,6 +1144,10 @@ TEST_F(PhysicalPlanTest, constructorChecks) {
   EXPECT_NE(
       localPartition(std::make_shared<exec::RoundRobinPartitionFunctionSpec>()),
       nullptr);
+  // CudfLocalPartition cannot drain at a barrier, unlike the core operator.
+  EXPECT_FALSE(
+      localPartition(std::make_shared<exec::RoundRobinPartitionFunctionSpec>())
+          ->supportsBarrier());
 
   // The window rules are the ones the rewriter applies to a core::WindowNode.
   auto window = [&](core::CallTypedExprPtr call,
