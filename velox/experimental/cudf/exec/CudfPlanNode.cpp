@@ -24,6 +24,7 @@
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
 #include "velox/common/memory/Memory.h"
+#include "velox/core/FixedPointPlanNodes.h"
 #include "velox/exec/HashPartitionFunction.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/expression/ExprOptimizer.h"
@@ -1459,6 +1460,12 @@ void validateCudfPlan(
     VELOX_USER_CHECK(
         ids.insert(node->id()).second,
         "Duplicate plan node ID: {}",
+        node->id());
+    // A fixed point runs its initial, body and convergence plans as subtasks.
+    // They are not sources of the node, so nothing here checks them.
+    VELOX_USER_CHECK(
+        !node->is<core::FixedPointNode>(),
+        "FixedPoint is not supported in a cuDF plan: {}",
         node->id());
     const auto traits = cudf_velox::detail::cudfPlanNodeTraits(node, queryCtx);
     for (size_t i = 0; i < traits.inputs.size(); ++i) {

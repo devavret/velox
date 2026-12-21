@@ -128,6 +128,9 @@ void unregisterCudfPlanNodeDescriptor(const std::string& name);
 /// asks each cuDF plan node whether it can run with the session settings of
 /// 'queryCtx', through detail::unsupportedReasonForSession(). Pass the
 /// QueryCtx that the task will run with.
+///
+/// Throws if the plan has a core::FixedPointNode, whose nested plans are not
+/// sources and are not checked.
 void validateCudfPlan(
     const core::PlanNodePtr& plan,
     const core::QueryCtx& queryCtx,

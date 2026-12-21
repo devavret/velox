@@ -22,6 +22,7 @@
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/core/FixedPointPlanNodes.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -1702,6 +1703,38 @@ TEST_F(PhysicalPlanTest, brokenPlans) {
               .transportKind = std::string{core::TransportKind::kUcx}},
           values()),
       "Incorrect input contract for Exchange (exchange-with-source)");
+}
+
+// A fixed point runs its nested plans as subtasks. They are not sources of
+// the node, so validation cannot check them and fails a plan that has one.
+TEST_F(PhysicalPlanTest, fixedPoint) {
+  const auto schema = ROW("x", BIGINT());
+  // The body hands the host vectors of the state to a node that takes cuDF
+  // vectors.
+  const auto body = std::make_shared<CudfToVeloxNode>(
+      "download",
+      std::make_shared<core::StateSourceNode>(
+          "state_source", "n", schema->names(), /*delta=*/false, schema));
+  const auto fixedPoint = std::make_shared<core::FixedPointNode>(
+      "fixed_point",
+      std::vector<core::StateDeclarationPtr>{
+          std::make_shared<core::VectorStateDeclaration>(
+              "n", schema, /*initialPlan=*/nullptr, /*append=*/false)},
+      std::vector<core::PlanNodePtr>{body},
+      core::ConvergenceConfig{
+          .maxIterations = 1, .errorWhenMaxIterationReached = false},
+      "n");
+  VELOX_ASSERT_USER_THROW(
+      validateCudfPlan(fixedPoint, *queryCtx_),
+      "FixedPoint is not supported in a cuDF plan: fixed_point");
+  VELOX_ASSERT_USER_THROW(
+      validateCudfPlan(
+          PlanBuilder()
+              .addNode([&](auto, auto) { return fixedPoint; })
+              .project({"x + 1"})
+              .planNode(),
+          *queryCtx_),
+      "FixedPoint is not supported in a cuDF plan: fixed_point");
 }
 
 TEST_F(PhysicalPlanTest, unsupportedColumns) {
