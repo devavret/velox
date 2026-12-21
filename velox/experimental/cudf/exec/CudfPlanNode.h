@@ -98,7 +98,9 @@ class CudfPlanNodeDescriptor {
   virtual bool canHandle(const core::PlanNode& node) const = 0;
 
   /// Returns what 'node' takes from each source and what it produces in the
-  /// session of 'queryCtx'.
+  /// session of 'queryCtx'. For a class that derives from a core plan node,
+  /// LocalPlanner builds the operator of the core class, and the traits must
+  /// agree with what that operator takes and produces. Nothing checks this.
   virtual CudfPlanNodeTraits traits(
       const core::PlanNode& node,
       const core::QueryCtx& queryCtx) const = 0;

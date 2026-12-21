@@ -172,11 +172,16 @@ change needs a rebuilding descriptor; the rewriter fails instead of retaining
 stale sources. Operator construction stays in the application's ordinary
 `Operator::PlanNodeTranslator`.
 
-A class that derives from a core plan node, such as `core::FilterNode`, always
-runs as the core CPU operator: LocalPlanner matches the core type before it
-asks a `PlanNodeTranslator`. A descriptor for such a class must declare Velox
-inputs and a Velox output. To run an operation on cuDF, derive the node class
-from `core::PlanNode` directly.
+A class that derives from a core plan node, such as `core::FilterNode`, runs
+as the operator that LocalPlanner builds for the core class: LocalPlanner
+matches the core type before it asks a `PlanNodeTranslator`. A descriptor for
+such a class must declare the representation that operator supports. For most
+core nodes that is Velox inputs and a Velox output. A table scan over a GPU
+connector and an exchange with UCX transport produce cuDF vectors, and a
+partitioned output with UCX transport takes them. Neither the rewriter nor
+`validateCudfPlan()` checks this agreement, so a descriptor that declares
+another representation fails when the query runs. To run an operation with an
+operator of your own, derive the node class from `core::PlanNode` directly.
 
 A class that derives from a built-in cuDF plan node, such as `CudfLimitNode`,
 does not get the built-in operator: the built-in translators take only the
