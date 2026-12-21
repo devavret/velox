@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
+#include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
 #include "velox/experimental/cudf/exec/CudfRowNumber.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
@@ -38,21 +39,6 @@ using namespace facebook::velox::exec;
 using namespace facebook::velox::exec::test;
 
 namespace {
-
-// Returns the cuDF plan node that 'plan', a core::RowNumberNode, lowers to.
-std::shared_ptr<const cudf_velox::CudfRowNumberNode> toCudfRowNumberNode(
-    const core::PlanNodePtr& plan) {
-  auto node = std::dynamic_pointer_cast<const core::RowNumberNode>(plan);
-  VELOX_CHECK_NOT_NULL(node);
-  return std::make_shared<cudf_velox::CudfRowNumberNode>(
-      node->id(),
-      node->sources()[0],
-      node->partitionKeys(),
-      node->generateRowNumber()
-          ? std::make_optional(node->outputType()->names().back())
-          : std::nullopt,
-      node->limit());
-}
 
 class CudfRowNumberTest : public OperatorTestBase {
  protected:
@@ -335,7 +321,10 @@ TEST_F(CudfRowNumberTest, noRowLossWithBackpressuringDownstream) {
       core::QueryCtx::create(driverExecutor_.get()),
       Task::ExecutionMode::kParallel);
   DriverCtx driverCtx(task, 0, 0, 0, 0);
-  CudfRowNumber rowNumber(0, &driverCtx, toCudfRowNumberNode(plan));
+  CudfRowNumber rowNumber(
+      0,
+      &driverCtx,
+      cudf_velox::detail::lowerInPlace<cudf_velox::CudfRowNumberNode>(plan));
   BackpressureOperator consumer(1, &driverCtx, downstream);
   EXPECT_EQ(rowNumber.operatorType(), "CudfRowNumber");
 
@@ -446,7 +435,10 @@ TEST_F(CudfRowNumberTest, keyTypeChangeAcrossBatchesThrows) {
       core::QueryCtx::create(driverExecutor_.get()),
       Task::ExecutionMode::kParallel);
   DriverCtx driverCtx(task, 0, 0, 0, 0);
-  CudfRowNumber rowNumber(0, &driverCtx, toCudfRowNumberNode(plan));
+  CudfRowNumber rowNumber(
+      0,
+      &driverCtx,
+      cudf_velox::detail::lowerInPlace<cudf_velox::CudfRowNumberNode>(plan));
 
   auto& config = CudfConfig::getInstance();
   const auto originalUnit = config.timestampUnit;

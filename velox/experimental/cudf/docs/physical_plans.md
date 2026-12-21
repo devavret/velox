@@ -1,15 +1,16 @@
-# Explicit cuDF physical plans
+# Explicit cuDF plans
 
-The physical-plan path selects GPU implementations before Velox builds drivers.
+A cuDF plan is a plan of explicit cuDF plan nodes. It selects GPU
+implementations before Velox builds drivers.
 It is opt-in while engines migrate from the general cuDF driver adapter.
 All code in this layer lives under `experimental/cudf`; no Velox core hook is
 required.
 
 ## Entry points
 
-Register cuDF with `CudfConfig::enableDriverAdapter = false` before constructing
-tasks. For configuration-file users, set `cudf.driver_adapter_enabled=false`.
-The general adapter and physical planning are mutually exclusive:
+Register cuDF with `CudfConfig::driverAdapterEnabled = false` before
+constructing tasks. For configuration-file users, set `cudf.driver_adapter_enabled=false`.
+The general adapter and cuDF plans are mutually exclusive:
 `CudfPlanRewriter::rewrite` fails with a user error if cuDF is not registered
 or if the driver adapter is enabled.
 
@@ -19,10 +20,10 @@ Engines with ordinary Velox plans can use the compatibility rewriter:
 CudfPlanRewriter::Config config;
 config.queryCtx = queryCtx; // The actual context used by the task.
 config.allowCpuFallback = false; // Optional. Defaults to true.
-auto physicalPlan = CudfPlanRewriter::rewrite(cpuPlan, config);
+auto cudfPlan = CudfPlanRewriter::rewrite(cpuPlan, config);
 ```
 
-Engines that construct complete physical plans directly do not need the
+Engines that construct complete cuDF plans directly do not need the
 rewriter. They can call `validateCudfPlan(plan, *queryCtx)` before creating the
 task. This checks representation boundaries, source arity, node IDs, conversion
 types, and terminal output. It also asks each cuDF plan node whether it can run
@@ -64,8 +65,8 @@ types of the node. The driver adapter, for a join, a local partition and a
 local merge, looks at every node below it: each of those runs as two
 operators in two pipelines, which the driver adapter converts separately, and
 both have to make the same choice. A scan has no cuDF plan node, so its rule
-is `isGpuTableScan()` in `GpuPlacement.h`. Both also keep a node on the CPU
-when one of its `comparisonKeys()` has a type with custom comparison, such
+is `isGpuTableScan()` in `TableScanPlacement.h`. Both also keep a node on the
+CPU when one of its `comparisonKeys()` has a type with custom comparison, such
 as TIMESTAMP WITH TIME ZONE: cuDF compares the physical value. The
 lookup side of an index lookup join is the exception: the join reads the table
 handle of that scan and gets no vectors from it, so the rewriter leaves the
@@ -84,7 +85,7 @@ and does not ask for this limit. Nodes that must run
 single-threaded keep doing so: `CudfLocalMergeNode` and `CudfLocalPartitionNode`
 inherit `requiresSingleThread()` from their core base classes, and the other
 cuDF plan nodes override it the same way as their core counterparts. The limit
-applies only to physical plans, because the general driver adapter runs after
+applies only to cuDF plans, because the general driver adapter runs after
 LocalPlanner has fixed the driver counts.
 
 ## Built-in nodes
@@ -94,8 +95,9 @@ definition says up to three things about its node:
 
 - `unsupportedReason`: why a given core plan node cannot become the cuDF plan
   node, if it cannot.
-- `lower`: how to build the cuDF plan node from the core plan node and its
-  sources, which the caller has already rewritten.
+- `lower`: how to build the cuDF plan node from the core plan node, over the
+  sources of the core plan node. The rewriter rewrites the sources afterwards
+  and installs them with `withSources`.
 - The operator that runs the cuDF plan node, or `createOperator` when
   creating it takes more than the node.
 
@@ -190,9 +192,11 @@ in registration order. Unregister by name for targeted test cleanup.
 
 ## Aggregation types
 
-`CudfAggregationNode` is constructed from its source, output schema, aggregation
-step, grouping keys, aggregate descriptions, and execution settings. It neither
-accepts nor retains a CPU aggregation node.
+`CudfAggregationNode` is constructed from its source, aggregation step,
+grouping keys, the names of the aggregate columns, aggregate descriptions, and
+execution settings. It derives its output schema: the grouping keys followed
+by one column for each aggregate. It neither accepts nor retains a CPU
+aggregation node.
 
 The node does not carry the type of an aggregate's state. The cuDF aggregation
 operators take it from the aggregate function, which declares a state type for
@@ -225,8 +229,8 @@ fusion hook.
 
 ## Current scope
 
-This is an in-process physical-plan API and migration path. Coordinator wire
-formats, complete physical-node serialization/trace replay, new compact
+This is an in-process cuDF plan API and migration path. Coordinator wire
+formats, complete cuDF plan node serialization/trace replay, new compact
 aggregation encodings, and removal of the remaining local-boundary adapter are
 separate follow-ups. Existing legacy execution stays the default until an
 engine explicitly opts in.
@@ -234,5 +238,5 @@ engine explicitly opts in.
 Tests should pass the intended plan explicitly, for example
 `AssertQueryBuilder(rewriteToCudfPlan(plan, queryCtx)).queryCtx(queryCtx)`
 using the test helper, or
-`AssertQueryBuilder(physicalPlan)`. AssertQueryBuilder itself does not translate
+`AssertQueryBuilder(cudfPlan)`. AssertQueryBuilder itself does not translate
 plans.

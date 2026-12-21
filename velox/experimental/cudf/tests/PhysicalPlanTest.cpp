@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 #include "velox/experimental/cudf/CudfConfig.h"
-#include "velox/experimental/cudf/exec/CudfPlanNodes.h"
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfPlanRewriter.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -222,7 +222,7 @@ class PhysicalPlanTest : public exec::test::OperatorTestBase {
     auto& config = CudfConfig::getInstance();
     saved_.emplace(config);
     config.enabled = true;
-    config.enableDriverAdapter = false;
+    config.driverAdapterEnabled = false;
     config.allowCpuFallback = true;
     config.concatOptimizationEnabled = false;
     registerCudf();
@@ -277,7 +277,7 @@ class PhysicalPlanTest : public exec::test::OperatorTestBase {
   RowVectorPtr input_;
 };
 
-TEST_F(PhysicalPlanTest, validationChecksRepresentations) {
+TEST_F(PhysicalPlanTest, representations) {
   // A descriptor-backed node between explicit conversions validates and runs.
   auto upload = std::make_shared<CudfFromVeloxNode>("upload", values());
   auto plan = std::make_shared<CudfToVeloxNode>(
@@ -309,7 +309,7 @@ TEST_F(PhysicalPlanTest, validationChecksRepresentations) {
 
 // A plan is valid for the session settings of the QueryCtx it is validated
 // with, which may differ from the ones it was built with.
-TEST_F(PhysicalPlanTest, validationChecksSessionSettings) {
+TEST_F(PhysicalPlanTest, sessionSettings) {
   // The cuDF cast from VARCHAR is a Presto function.
   registerPrestoFunctions(CudfConfig::getInstance().functionNamePrefix);
   SCOPE_EXIT {
@@ -325,27 +325,27 @@ TEST_F(PhysicalPlanTest, validationChecksSessionSettings) {
 
   // cuDF parses a VARCHAR the way CAST does without legacy_cast.
   {
-    auto physical = rewrite(
+    auto cudfPlan = rewrite(
         PlanBuilder()
             .values({data})
             .project({"cast(s as bigint) AS v"})
             .planNode());
-    ASSERT_EQ(count(physical, "CudfFilterProject"), 1);
-    validateCudfPlan(physical, *queryCtx_);
+    ASSERT_EQ(count(cudfPlan, "CudfFilterProject"), 1);
+    validateCudfPlan(cudfPlan, *queryCtx_);
     VELOX_ASSERT_USER_THROW(
-        validateCudfPlan(physical, *legacyCastCtx),
+        validateCudfPlan(cudfPlan, *legacyCastCtx),
         "cuDF cannot run plan node CudfFilterProject (1): FilterProject projections cannot be evaluated by cuDF");
   }
   {
-    auto physical = rewrite(
+    auto cudfPlan = rewrite(
         PlanBuilder()
             .values({data})
             .filter("cast(s as bigint) > 1")
             .planNode());
-    ASSERT_EQ(count(physical, "CudfFilterProject"), 1);
-    validateCudfPlan(physical, *queryCtx_);
+    ASSERT_EQ(count(cudfPlan, "CudfFilterProject"), 1);
+    validateCudfPlan(cudfPlan, *queryCtx_);
     VELOX_ASSERT_USER_THROW(
-        validateCudfPlan(physical, *legacyCastCtx),
+        validateCudfPlan(cudfPlan, *legacyCastCtx),
         "cuDF cannot run plan node CudfFilterProject (1): FilterProject filter cannot be evaluated by cuDF");
   }
 
@@ -422,7 +422,7 @@ TEST_F(PhysicalPlanTest, validationChecksSessionSettings) {
   }
 }
 
-TEST_F(PhysicalPlanTest, conversionsRejectUnsupportedTypes) {
+TEST_F(PhysicalPlanTest, conversionTypes) {
   auto data = makeRowVector(
       {"k", "m"},
       {makeFlatVector<int64_t>({1}),
@@ -444,24 +444,24 @@ TEST_F(PhysicalPlanTest, conversionsRejectUnsupportedTypes) {
       "(app) across a cuDF boundary");
 }
 
-TEST_F(PhysicalPlanTest, driverAdapterRejectsCudfPlanNodes) {
+TEST_F(PhysicalPlanTest, driverAdapterEnabled) {
   unregisterCudf();
-  CudfConfig::getInstance().enableDriverAdapter = true;
+  CudfConfig::getInstance().driverAdapterEnabled = true;
   registerCudf();
   auto plan = std::make_shared<CudfToVeloxNode>(
       "download", std::make_shared<CudfFromVeloxNode>("upload", values()));
   VELOX_ASSERT_USER_THROW(
       AssertQueryBuilder(plan).queryCtx(queryCtx_).copyResults(pool()),
-      "Disable cudf.driver_adapter_enabled before executing physical cuDF plans");
+      "Disable cudf.driver_adapter_enabled before executing cuDF plans");
 }
 
-TEST_F(PhysicalPlanTest, rewriterRejectsDriverAdapterAndUnregisteredCudf) {
+TEST_F(PhysicalPlanTest, rewriterPreconditions) {
   auto plan = values();
   unregisterCudf();
   VELOX_ASSERT_USER_THROW(
       rewrite(plan), "cuDF must be registered before rewriting a plan");
 
-  CudfConfig::getInstance().enableDriverAdapter = true;
+  CudfConfig::getInstance().driverAdapterEnabled = true;
   registerCudf();
   VELOX_ASSERT_USER_THROW(
       rewrite(plan),
@@ -471,7 +471,7 @@ TEST_F(PhysicalPlanTest, rewriterRejectsDriverAdapterAndUnregisteredCudf) {
 // A subclass of a built-in cuDF plan node may add behaviour that the built-in
 // operator does not have, so the built-in translator leaves it to the
 // translator of its owner.
-TEST_F(PhysicalPlanTest, subclassOfBuiltInNodeNeedsItsOwnTranslator) {
+TEST_F(PhysicalPlanTest, builtInSubclass) {
   class CustomLimitNode final : public CudfLimitNode {
    public:
     using CudfLimitNode::CudfLimitNode;
@@ -485,16 +485,16 @@ TEST_F(PhysicalPlanTest, subclassOfBuiltInNodeNeedsItsOwnTranslator) {
       "Unsupported plan node: -- CudfLimit[limit]");
 }
 
-TEST_F(PhysicalPlanTest, detailsShowKeysAndExpressions) {
+TEST_F(PhysicalPlanTest, details) {
   auto data = makeRowVector(
       {"c0", "c1"},
       {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
   auto details = [&](const core::PlanNodePtr& plan, std::string_view name) {
-    auto physical = rewrite(plan);
+    auto cudfPlan = rewrite(plan);
     const auto* node = core::PlanNode::findFirstNode(
-        physical.get(),
+        cudfPlan.get(),
         [&](const core::PlanNode* node) { return node->name() == name; });
-    VELOX_CHECK_NOT_NULL(node, "{}", physical->toString(true, true));
+    VELOX_CHECK_NOT_NULL(node, "{}", cudfPlan->toString(true, true));
     return node->toString(true, false);
   };
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
@@ -537,7 +537,7 @@ TEST_F(PhysicalPlanTest, detailsShowKeysAndExpressions) {
           testing::HasSubstr("filter: lt(")));
 }
 
-TEST_F(PhysicalPlanTest, aggregationConstructsWithoutCpuPlan) {
+TEST_F(PhysicalPlanTest, aggregationNode) {
   core::AggregationNode::Aggregate sum;
   sum.call = std::make_shared<core::CallTypedExpr>(
       BIGINT(),
@@ -559,7 +559,7 @@ TEST_F(PhysicalPlanTest, aggregationConstructsWithoutCpuPlan) {
   check(plan, makeRowVector({"s"}, {makeFlatVector<int64_t>({6})}));
 }
 
-TEST_F(PhysicalPlanTest, localMergeSplitsEverySourceWithBoundaryAdapter) {
+TEST_F(PhysicalPlanTest, localMerge) {
   auto generator = std::make_shared<core::PlanNodeIdGenerator>();
   auto left = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 3})});
   auto right = makeRowVector({"c0"}, {makeFlatVector<int64_t>({2, 4})});
@@ -595,7 +595,7 @@ TEST_F(PhysicalPlanTest, localMergeSplitsEverySourceWithBoundaryAdapter) {
   EXPECT_EQ(numLocalMerges, 1);
 }
 
-TEST_F(PhysicalPlanTest, boundaryAdapterRunsFirst) {
+TEST_F(PhysicalPlanTest, boundaryAdapterOrder) {
   // A driver adapter that claims every driver ends the adapter chain. One
   // registered before cuDF must not keep the cuDF local exchange operators
   // from being created.
@@ -636,7 +636,7 @@ TEST_F(PhysicalPlanTest, boundaryAdapterRunsFirst) {
   EXPECT_GT(numClaimed, 0);
 }
 
-TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
+TEST_F(PhysicalPlanTest, constructorChecks) {
   using Keys = std::vector<core::FieldAccessTypedExprPtr>;
   using Orders = std::vector<core::SortOrder>;
   auto source = std::make_shared<CudfFromVeloxNode>("upload", values());
@@ -1400,7 +1400,7 @@ TEST_F(PhysicalPlanTest, constructorsRejectUnsupportedArguments) {
       "CudfOrderBy plan node is not serializable");
 }
 
-TEST_F(PhysicalPlanTest, constructRowNumberWithoutCpuCounterpart) {
+TEST_F(PhysicalPlanTest, rowNumberNode) {
   auto data = makeRowVector(
       {"c0", "c1"},
       {makeFlatVector<int64_t>({1, 2, 1, 3}),
@@ -1450,7 +1450,7 @@ TEST_F(PhysicalPlanTest, constructRowNumberWithoutCpuCounterpart) {
       "CudfRowNumber keys must not be null");
 }
 
-TEST_F(PhysicalPlanTest, constructTopNRowNumberWithoutCpuCounterpart) {
+TEST_F(PhysicalPlanTest, topNRowNumberNode) {
   auto data = makeRowVector(
       {"c0", "c1"},
       {makeFlatVector<int64_t>({1, 2, 1, 3}),
@@ -1475,7 +1475,7 @@ TEST_F(PhysicalPlanTest, constructTopNRowNumberWithoutCpuCounterpart) {
            makeFlatVector<int64_t>({10, 20, 40})}));
 }
 
-TEST_F(PhysicalPlanTest, cudfMaxDriversLimitsGpuPipelines) {
+TEST_F(PhysicalPlanTest, maxDrivers) {
   // Returns the driver count of the pipeline that runs 'operatorType'.
   auto numDrivers = [](const exec::Task& task, std::string_view operatorType) {
     for (const auto& pipeline : task.taskStats().pipelineStats) {
@@ -1527,36 +1527,36 @@ TEST_F(PhysicalPlanTest, cudfMaxDriversLimitsGpuPipelines) {
   }
 }
 
-TEST_F(PhysicalPlanTest, externalDeviceNodeGetsConversionsAndExecutes) {
+TEST_F(PhysicalPlanTest, descriptorDeviceNode) {
   auto original = app(values(), Kind::kCudf, Kind::kCudf);
-  auto physical = rewrite(original);
-  EXPECT_EQ(count(physical, "CudfFromVelox"), 1);
-  EXPECT_EQ(count(physical, "CudfToVelox"), 1);
+  auto cudfPlan = rewrite(original);
+  EXPECT_EQ(count(cudfPlan, "CudfFromVelox"), 1);
+  EXPECT_EQ(count(cudfPlan, "CudfToVelox"), 1);
   EXPECT_EQ(original->sources()[0]->name(), "Values");
-  check(physical, input_);
-  EXPECT_EQ(rewrite(physical), physical);
+  check(cudfPlan, input_);
+  EXPECT_EQ(rewrite(cudfPlan), cudfPlan);
 }
 
-TEST_F(PhysicalPlanTest, intrinsicDeviceNodeNeedsNoDescriptor) {
+TEST_F(PhysicalPlanTest, intrinsicDeviceNode) {
   auto node = std::make_shared<NativeGpuNode>("native", values());
-  auto physical = rewrite(node);
-  check(physical, input_);
-  EXPECT_EQ(count(physical, "CudfFromVelox"), 1);
-  EXPECT_EQ(count(physical, "CudfToVelox"), 1);
+  auto cudfPlan = rewrite(node);
+  check(cudfPlan, input_);
+  EXPECT_EQ(count(cudfPlan, "CudfFromVelox"), 1);
+  EXPECT_EQ(count(cudfPlan, "CudfToVelox"), 1);
 }
 
-TEST_F(PhysicalPlanTest, externalHostNodePreservesGpuRegions) {
+TEST_F(PhysicalPlanTest, descriptorHostNode) {
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   auto source =
       PlanBuilder(ids).values({input_}).project({"k + 1 AS k"}).planNode();
   auto middle = app(source, Kind::kVelox, Kind::kVelox);
   auto plan = PlanBuilder(middle, ids).orderBy({"k"}, false).planNode();
-  auto physical = rewrite(plan);
-  EXPECT_EQ(count(physical, "CudfFromVelox"), 2);
-  EXPECT_EQ(count(physical, "CudfToVelox"), 2);
-  EXPECT_EQ(count(physical, "CudfFilterProject"), 1);
-  EXPECT_EQ(count(physical, "CudfOrderBy"), 1);
-  check(physical, makeRowVector({"k"}, {makeFlatVector<int64_t>({2, 3, 4})}));
+  auto cudfPlan = rewrite(plan);
+  EXPECT_EQ(count(cudfPlan, "CudfFromVelox"), 2);
+  EXPECT_EQ(count(cudfPlan, "CudfToVelox"), 2);
+  EXPECT_EQ(count(cudfPlan, "CudfFilterProject"), 1);
+  EXPECT_EQ(count(cudfPlan, "CudfOrderBy"), 1);
+  check(cudfPlan, makeRowVector({"k"}, {makeFlatVector<int64_t>({2, 3, 4})}));
 }
 
 TEST_F(PhysicalPlanTest, perSourceContracts) {
@@ -1568,10 +1568,10 @@ TEST_F(PhysicalPlanTest, perSourceContracts) {
       std::vector<core::PlanNodePtr>{left, right},
       input_->rowType(),
       CudfPlanNodeTraits{{Kind::kCudf, Kind::kVelox}, Kind::kCudf});
-  auto physical = rewrite(node, Kind::kCudf);
-  EXPECT_EQ(physical->sources()[0]->name(), "CudfFilterProject");
-  EXPECT_EQ(physical->sources()[1], right);
-  validateCudfPlan(physical, *queryCtx_, Kind::kCudf);
+  auto cudfPlan = rewrite(node, Kind::kCudf);
+  EXPECT_EQ(cudfPlan->sources()[0]->name(), "CudfFilterProject");
+  EXPECT_EQ(cudfPlan->sources()[1], right);
+  validateCudfPlan(cudfPlan, *queryCtx_, Kind::kCudf);
 }
 
 TEST_F(PhysicalPlanTest, sourceAndSinkContracts) {
@@ -1587,13 +1587,13 @@ TEST_F(PhysicalPlanTest, sourceAndSinkContracts) {
       std::vector<core::PlanNodePtr>{values()},
       input_->rowType(),
       CudfPlanNodeTraits{{Kind::kCudf}, {}});
-  auto physical = rewrite(sink);
-  EXPECT_EQ(physical->name(), "AppForward");
-  EXPECT_EQ(physical->sources()[0]->name(), "CudfFromVelox");
-  EXPECT_EQ(count(physical, "CudfToVelox"), 0);
+  auto cudfPlan = rewrite(sink);
+  EXPECT_EQ(cudfPlan->name(), "AppForward");
+  EXPECT_EQ(cudfPlan->sources()[0]->name(), "CudfFromVelox");
+  EXPECT_EQ(count(cudfPlan, "CudfToVelox"), 0);
 }
 
-TEST_F(PhysicalPlanTest, badRebuilderCannotDiscardRewrittenSources) {
+TEST_F(PhysicalPlanTest, rebuilderKeepsSources) {
   unregisterCudfPlanNodeDescriptor("app-test");
   registerCudfPlanNodeDescriptor(
       "app-test", std::make_shared<AppDescriptor>(true));
@@ -1602,7 +1602,25 @@ TEST_F(PhysicalPlanTest, badRebuilderCannotDiscardRewrittenSources) {
       "did not install the rewritten sources");
 }
 
-TEST_F(PhysicalPlanTest, validationAndContextAreExplicit) {
+TEST_F(PhysicalPlanTest, rebuilderKeepsSchema) {
+  unregisterCudfPlanNodeDescriptor("app-test");
+  registerCudfPlanNodeDescriptor(
+      "app-test", std::make_shared<AppDescriptor>(false, true));
+  VELOX_ASSERT_THROW(
+      rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
+      "must preserve its output schema");
+}
+
+TEST_F(PhysicalPlanTest, rebuilderKeepsId) {
+  unregisterCudfPlanNodeDescriptor("app-test");
+  registerCudfPlanNodeDescriptor(
+      "app-test", std::make_shared<AppDescriptor>(false, false, true));
+  VELOX_ASSERT_USER_THROW(
+      rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
+      "Rebuilding AppForward must preserve its ID");
+}
+
+TEST_F(PhysicalPlanTest, explicitContext) {
   auto invalid = std::make_shared<NativeGpuNode>("native", values());
   CudfPlanRewriter::Config missingContext;
   VELOX_ASSERT_THROW(
@@ -1613,25 +1631,24 @@ TEST_F(PhysicalPlanTest, validationAndContextAreExplicit) {
       validateCudfPlan(valid, *queryCtx_), "requested task representation");
 }
 
-TEST_F(PhysicalPlanTest, badRebuilderCannotChangeOutputSchema) {
-  unregisterCudfPlanNodeDescriptor("app-test");
-  registerCudfPlanNodeDescriptor(
-      "app-test", std::make_shared<AppDescriptor>(false, true));
-  VELOX_ASSERT_THROW(
-      rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
-      "must preserve its output schema");
+TEST_F(PhysicalPlanTest, sharedQueryContext) {
+  auto plan = PlanBuilder().values({input_}).project({"k + 1 AS k"}).planNode();
+  std::vector<std::future<core::PlanNodePtr>> fragments;
+  for (size_t i = 0; i < 8; ++i) {
+    fragments.push_back(std::async(std::launch::async, [&, plan] {
+      core::PlanNodePtr result;
+      for (size_t repeat = 0; repeat < 20; ++repeat) {
+        result = rewrite(plan);
+      }
+      return result;
+    }));
+  }
+  for (auto& fragment : fragments) {
+    EXPECT_EQ(count(fragment.get(), "CudfFilterProject"), 1);
+  }
 }
 
-TEST_F(PhysicalPlanTest, badRebuilderCannotChangeId) {
-  unregisterCudfPlanNodeDescriptor("app-test");
-  registerCudfPlanNodeDescriptor(
-      "app-test", std::make_shared<AppDescriptor>(false, false, true));
-  VELOX_ASSERT_USER_THROW(
-      rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
-      "Rebuilding AppForward must preserve its ID");
-}
-
-TEST_F(PhysicalPlanTest, descriptorRegistrationRejectsBadArguments) {
+TEST_F(PhysicalPlanTest, descriptorRegistration) {
   VELOX_ASSERT_USER_THROW(
       registerCudfPlanNodeDescriptor(
           "app-test", std::make_shared<AppDescriptor>()),
@@ -1642,7 +1659,7 @@ TEST_F(PhysicalPlanTest, descriptorRegistrationRejectsBadArguments) {
 }
 
 // The rewriter and validateCudfPlan() reject the same broken plans.
-TEST_F(PhysicalPlanTest, brokenPlansAreRejected) {
+TEST_F(PhysicalPlanTest, brokenPlans) {
   auto appNode = [&](const core::PlanNodeId& id,
                      std::vector<core::PlanNodePtr> sources,
                      CudfPlanNodeTraits traits) {
@@ -1681,7 +1698,7 @@ TEST_F(PhysicalPlanTest, brokenPlansAreRejected) {
       "Incorrect input contract for Exchange (exchange-with-source)");
 }
 
-TEST_F(PhysicalPlanTest, unsupportedColumnsCanBeRemovedBeforeGpuExecution) {
+TEST_F(PhysicalPlanTest, unsupportedColumns) {
   auto maps =
       makeMapVector<int64_t, int64_t>({{{1, 10}}, {{2, 20}}, {{3, 30}}});
   auto data =
@@ -1691,16 +1708,16 @@ TEST_F(PhysicalPlanTest, unsupportedColumnsCanBeRemovedBeforeGpuExecution) {
                   .project({"k"})
                   .orderBy({"k"}, false)
                   .planNode();
-  auto physical = rewrite(plan);
-  auto sort = core::PlanNode::findFirstNode<CudfOrderByNode>(physical.get());
+  auto cudfPlan = rewrite(plan);
+  auto sort = core::PlanNode::findFirstNode<CudfOrderByNode>(cudfPlan.get());
   ASSERT_NE(sort, nullptr);
   ASSERT_TRUE(sort->sources()[0]->is<CudfFromVeloxNode>());
   EXPECT_TRUE(sort->sources()[0]->sources()[0]->is<core::ProjectNode>());
-  EXPECT_EQ(count(physical, "CudfFromVelox"), 1);
-  check(physical, input_);
+  EXPECT_EQ(count(cudfPlan, "CudfFromVelox"), 1);
+  check(cudfPlan, input_);
 }
 
-TEST_F(PhysicalPlanTest, queryConfigDisablesLowering) {
+TEST_F(PhysicalPlanTest, cudfDisabled) {
   queryCtx_ = core::QueryCtx::create(
       executor_.get(),
       core::QueryConfig({{CudfConfig::kCudfEnabled, "false"}}));
@@ -1709,7 +1726,7 @@ TEST_F(PhysicalPlanTest, queryConfigDisablesLowering) {
   check(plan, makeRowVector({"k"}, {makeFlatVector<int64_t>({4, 2, 3})}));
 }
 
-TEST_F(PhysicalPlanTest, callerDisablesCpuFallback) {
+TEST_F(PhysicalPlanTest, noCpuFallback) {
   auto strictRewrite = [&](const core::PlanNodePtr& plan) {
     return rewrite(plan, Kind::kVelox, /*allowCpuFallback=*/false);
   };
@@ -1784,7 +1801,7 @@ TEST_F(PhysicalPlanTest, callerDisablesCpuFallback) {
   }
 }
 
-TEST_F(PhysicalPlanTest, httpAndUcxOutputContracts) {
+TEST_F(PhysicalPlanTest, outputTransport) {
   for (auto transport :
        {core::TransportKind::kInMemory, core::TransportKind::kUcx}) {
     auto plan =
@@ -1798,36 +1815,19 @@ TEST_F(PhysicalPlanTest, httpAndUcxOutputContracts) {
                 {},
                 core::ShuffleOptions{.transportKind = std::string{transport}})
             .planNode();
-    auto physical = rewrite(plan);
-    EXPECT_TRUE(physical->is<core::PartitionedOutputNode>());
+    auto cudfPlan = rewrite(plan);
+    EXPECT_TRUE(cudfPlan->is<core::PartitionedOutputNode>());
     EXPECT_EQ(
-        physical->sources()[0]->name(),
+        cudfPlan->sources()[0]->name(),
         transport == core::TransportKind::kUcx ? "CudfAggregation"
                                                : "CudfToVelox");
     auto aggregation =
-        core::PlanNode::findFirstNode<CudfAggregationNode>(physical.get());
+        core::PlanNode::findFirstNode<CudfAggregationNode>(cudfPlan.get());
     ASSERT_NE(aggregation, nullptr);
   }
 }
 
-TEST_F(PhysicalPlanTest, concurrentFragmentsShareQueryContext) {
-  auto plan = PlanBuilder().values({input_}).project({"k + 1 AS k"}).planNode();
-  std::vector<std::future<core::PlanNodePtr>> fragments;
-  for (size_t i = 0; i < 8; ++i) {
-    fragments.push_back(std::async(std::launch::async, [&, plan] {
-      core::PlanNodePtr result;
-      for (size_t repeat = 0; repeat < 20; ++repeat) {
-        result = rewrite(plan);
-      }
-      return result;
-    }));
-  }
-  for (auto& fragment : fragments) {
-    EXPECT_EQ(count(fragment.get(), "CudfFilterProject"), 1);
-  }
-}
-
-TEST_F(PhysicalPlanTest, httpAndUcxInputContracts) {
+TEST_F(PhysicalPlanTest, inputTransport) {
   const auto inputType = ROW("s", BIGINT());
   for (auto transport :
        {core::TransportKind::kInMemory, core::TransportKind::kUcx}) {
@@ -1838,9 +1838,9 @@ TEST_F(PhysicalPlanTest, httpAndUcxInputContracts) {
                 core::ShuffleOptions{.transportKind = std::string{transport}})
             .finalAggregation({}, {"sum(s)"}, {{BIGINT()}})
             .planNode();
-    auto physical = rewrite(plan);
+    auto cudfPlan = rewrite(plan);
     auto aggregation =
-        core::PlanNode::findFirstNode<CudfAggregationNode>(physical.get());
+        core::PlanNode::findFirstNode<CudfAggregationNode>(cudfPlan.get());
     ASSERT_NE(aggregation, nullptr);
     EXPECT_EQ(
         aggregation->sources()[0]->name(),
@@ -1848,7 +1848,7 @@ TEST_F(PhysicalPlanTest, httpAndUcxInputContracts) {
   }
 }
 
-TEST_F(PhysicalPlanTest, ucxMergeRequiresExplicitSort) {
+TEST_F(PhysicalPlanTest, ucxMerge) {
   auto type = ROW("s", BIGINT());
   auto merge = std::make_shared<core::MergeExchangeNode>(
       "merge",
@@ -1858,9 +1858,9 @@ TEST_F(PhysicalPlanTest, ucxMergeRequiresExplicitSort) {
       std::vector<core::SortOrder>{core::SortOrder(true, false)},
       core::ShuffleOptions{
           .transportKind = std::string{core::TransportKind::kUcx}});
-  auto physical = rewrite(merge, Kind::kCudf);
-  EXPECT_EQ(count(physical, "CudfOrderBy"), 1);
-  EXPECT_EQ(physical->sources()[0]->id(), merge->id());
+  auto cudfPlan = rewrite(merge, Kind::kCudf);
+  EXPECT_EQ(count(cudfPlan, "CudfOrderBy"), 1);
+  EXPECT_EQ(cudfPlan->sources()[0]->id(), merge->id());
 }
 } // namespace
 } // namespace facebook::velox::cudf_velox::test

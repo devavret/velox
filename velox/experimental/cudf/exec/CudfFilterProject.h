@@ -16,8 +16,8 @@
 
 #pragma once
 
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
-#include "velox/experimental/cudf/exec/CudfPlanNodes.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
 #include "velox/core/PlanNode.h"

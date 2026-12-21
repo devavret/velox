@@ -1218,9 +1218,9 @@ TEST_F(CudfDecimalTest, decimalSumGlobalSingleRescalesOutput) {
         false,
         false,
         source);
-    auto physical = detail::lowerInPlace<CudfAggregationNode>(aggregation);
+    auto cudfNode = detail::lowerInPlace<CudfAggregationNode>(aggregation);
     auto aggregators = toReduceAggregators(
-        *physical,
+        *cudfNode,
         core::AggregationNode::Step::kSingle,
         aggregation->outputType(),
         {nullptr},

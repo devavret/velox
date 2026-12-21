@@ -169,7 +169,7 @@ struct CudfConfig {
   /// Whether to register the cuDF driver adapter, which replaces CPU
   /// operators with cuDF operators after drivers are created. Set to false to
   /// run plans of cuDF plan nodes instead.
-  bool enableDriverAdapter{true};
+  bool driverAdapterEnabled{true};
 
   /// Maximum number of drivers for a pipeline that contains cuDF plan nodes.
   /// Pipelines without them keep the task's driver count. Unset means no

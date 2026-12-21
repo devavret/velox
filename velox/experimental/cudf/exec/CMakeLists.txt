@@ -50,11 +50,11 @@ add_library(
   DecimalAggregationHostOps.cpp
   DecimalAggregationState.cpp
   GpuCapabilities.cpp
-  GpuPlacement.cpp
   GpuResources.cpp
   OperatorAdapters.cpp
   PrestoAggregateFunctions.cpp
   SparkAggregateFunctions.cpp
+  TableScanPlacement.cpp
   ToCudf.cpp
   Utilities.cpp
   VeloxCudfInterop.cpp

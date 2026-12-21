@@ -15,10 +15,10 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
-#include "velox/experimental/cudf/exec/CudfPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfPlanRewriter.h"
-#include "velox/experimental/cudf/exec/GpuPlacement.h"
+#include "velox/experimental/cudf/exec/TableScanPlacement.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -810,7 +810,7 @@ core::PlanNodePtr CudfPlanRewriter::rewrite(
       cudfIsRegistered(),
       "cuDF must be registered before rewriting a plan for cuDF: call registerCudf()");
   VELOX_USER_CHECK(
-      !CudfConfig::getInstance().enableDriverAdapter,
+      !CudfConfig::getInstance().driverAdapterEnabled,
       "cudf.driver_adapter_enabled must be false to rewrite a plan for cuDF: the cuDF driver adapter does not run cuDF plan nodes");
   Rewriter rewriter(config);
   return rewriter.rewrite(root);

@@ -1716,7 +1716,7 @@ Note: These configurations are experimental and subject to change.
      - true
      - If true, register the cuDF driver adapter, which replaces CPU operators with cuDF operators after drivers are created.
        Set to false to run plans of cuDF plan nodes instead, which an engine builds itself or gets from ``CudfPlanRewriter``.
-       See `Explicit cuDF physical plans <https://github.com/facebookincubator/velox/blob/main/velox/experimental/cudf/docs/physical_plans.md>`_.
+       See `Explicit cuDF plans <https://github.com/facebookincubator/velox/blob/main/velox/experimental/cudf/docs/physical_plans.md>`_.
    * - cudf.max_drivers
      - integer
      -

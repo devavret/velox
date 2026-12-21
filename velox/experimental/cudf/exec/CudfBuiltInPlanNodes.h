@@ -44,6 +44,8 @@ class CudfUnaryPlanNode : public CudfPlanNode {
         sources_{std::move(source)},
         outputType_(std::move(outputType)) {}
 
+  // Returns a copy of this node, of class Node, that reads from 'sources'.
+  // Throws unless there is one source with the type of the current source.
   template <typename Node>
   core::PlanNodePtr copyWithSources(
       std::vector<core::PlanNodePtr> sources) const {
@@ -62,11 +64,14 @@ class CudfUnaryPlanNode : public CudfPlanNode {
     return copy;
   }
 
+  // The one source. Not const, so that copyWithSources() can replace it in
+  // the copy.
   std::vector<core::PlanNodePtr> sources_;
+  // Derived by the constructor of the subclass or checked by it.
   const RowTypePtr outputType_;
 };
 
-/// One physical cuDF node for the Filter, Project, or fused Filter+Project
+/// One cuDF plan node for the Filter, Project, or fused Filter+Project
 /// execution unit.
 class CudfFilterProjectNode : public CudfUnaryPlanNode {
  public:
@@ -109,30 +114,41 @@ class CudfFilterProjectNode : public CudfUnaryPlanNode {
     return "CudfFilterProject";
   }
 
+  /// Whether the node filters, which is when it has a filter expression.
   bool hasFilter() const {
     return filter_ != nullptr;
   }
 
+  /// Whether the node projects. A node that does not project produces the
+  /// columns of its source.
   bool hasProject() const {
     return projectNodeId_.has_value();
   }
 
+  /// The ID of the core FilterNode this node stands for, if it filters. The
+  /// operator reports its filter statistics under this ID.
   const std::optional<core::PlanNodeId>& filterNodeId() const {
     return filterNodeId_;
   }
 
+  /// The ID of the core ProjectNode this node stands for, if it projects.
   const std::optional<core::PlanNodeId>& projectNodeId() const {
     return projectNodeId_;
   }
 
+  /// The BOOLEAN filter expression, or null for a node that does not filter.
   const core::TypedExprPtr& filter() const {
     return filter_;
   }
 
+  /// One expression for each output column, or empty for a node that does
+  /// not project.
   const std::vector<core::TypedExprPtr>& projections() const {
     return projections_;
   }
 
+  /// Whether the projections only take fields out of ROW columns, as a core
+  /// LazyDereferenceNode does.
   bool isLazyDereference() const {
     return lazyDereference_;
   }
@@ -140,10 +156,15 @@ class CudfFilterProjectNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Set together with 'filter_'.
   const std::optional<core::PlanNodeId> filterNodeId_;
+  // Set for a node that projects.
   const std::optional<core::PlanNodeId> projectNodeId_;
+  // Null for a node that does not filter.
   const core::TypedExprPtr filter_;
+  // Empty for a node that does not project.
   const std::vector<core::TypedExprPtr> projections_;
+  // Only for a projection without a filter.
   const bool lazyDereference_;
 };
 
@@ -177,20 +198,25 @@ class CudfAggregationNode : public CudfUnaryPlanNode {
     return "CudfAggregation";
   }
 
+  /// Which part of a multi-step aggregation this node runs. Decides whether
+  /// the aggregates read raw input or state, and produce state or results.
   core::AggregationNode::Step step() const {
     return step_;
   }
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// Columns of the source. Empty for a global aggregation.
   const std::vector<core::FieldAccessTypedExprPtr>& groupingKeys() const {
     return groupingKeys_;
   }
 
+  /// One aggregate for each output column after the grouping keys.
   const std::vector<core::AggregationNode::Aggregate>& aggregates() const {
     return aggregates_;
   }
 
+  /// Whether rows with a NULL grouping key are dropped.
   bool ignoreNullKeys() const {
     return ignoreNullKeys_;
   }
@@ -198,9 +224,13 @@ class CudfAggregationNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Decides whether the aggregates read raw input or state.
   const core::AggregationNode::Step step_;
+  // Empty for a global aggregation.
   const std::vector<core::FieldAccessTypedExprPtr> groupingKeys_;
+  // In output column order, after the grouping keys.
   const std::vector<core::AggregationNode::Aggregate> aggregates_;
+  // Drops rows with a NULL grouping key.
   const bool ignoreNullKeys_;
 };
 
@@ -264,10 +294,13 @@ class CudfHashJoinNode : public CudfPlanNode {
     return "CudfHashJoin";
   }
 
+  /// Which rows of each side the join keeps.
   core::JoinType joinType() const {
     return joinType_;
   }
 
+  /// Whether a semi project or anti join follows the NULL rules of IN: a
+  /// NULL key on either side can make the match unknown.
   bool isNullAware() const {
     return nullAware_;
   }
@@ -306,14 +339,18 @@ class CudfHashJoinNode : public CudfPlanNode {
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// The join keys of the probe side, paired by position with rightKeys().
   const std::vector<core::FieldAccessTypedExprPtr>& leftKeys() const {
     return leftKeys_;
   }
 
+  /// The join keys of the build side.
   const std::vector<core::FieldAccessTypedExprPtr>& rightKeys() const {
     return rightKeys_;
   }
 
+  /// The condition that matched rows must also meet, over columns of both
+  /// sides. Null if there is none.
   const core::TypedExprPtr& filter() const {
     return filter_;
   }
@@ -321,12 +358,19 @@ class CudfHashJoinNode : public CudfPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Which rows of each side the join keeps.
   const core::JoinType joinType_;
+  // Only for semi project and anti joins.
   const bool nullAware_;
+  // Columns of the probe side, paired by position with 'rightKeys_'.
   const std::vector<core::FieldAccessTypedExprPtr> leftKeys_;
+  // Columns of the build side.
   const std::vector<core::FieldAccessTypedExprPtr> rightKeys_;
+  // Null if the join has no filter.
   const core::TypedExprPtr filter_;
+  // The probe side, then the build side.
   std::vector<core::PlanNodePtr> sources_;
+  // Checked against the sources and the join type by the constructor.
   const RowTypePtr outputType_;
 };
 
@@ -379,12 +423,14 @@ class CudfNestedLoopJoinNode : public CudfPlanNode {
     return "CudfNestedLoopJoin";
   }
 
+  /// Which rows of each side the join keeps.
   core::JoinType joinType() const {
     return joinType_;
   }
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// The condition over columns of both sides. Null for a cross join.
   const core::TypedExprPtr& joinCondition() const {
     return joinCondition_;
   }
@@ -392,9 +438,13 @@ class CudfNestedLoopJoinNode : public CudfPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Which rows of each side the join keeps.
   const core::JoinType joinType_;
+  // Null for a cross join.
   const core::TypedExprPtr joinCondition_;
+  // The probe side, then the build side.
   std::vector<core::PlanNodePtr> sources_;
+  // Checked against the sources and the join type by the constructor.
   const RowTypePtr outputType_;
 };
 
@@ -424,10 +474,12 @@ class CudfOrderByNode : public CudfUnaryPlanNode {
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// The columns the rows are ordered by, most significant first.
   const std::vector<core::FieldAccessTypedExprPtr>& sortingKeys() const {
     return sortingKeys_;
   }
 
+  /// One order for each sorting key.
   const std::vector<core::SortOrder>& sortingOrders() const {
     return sortingOrders_;
   }
@@ -436,6 +488,7 @@ class CudfOrderByNode : public CudfUnaryPlanNode {
     return !isPartial_;
   }
 
+  /// Whether each driver sorts only its own input.
   bool isPartial() const {
     return isPartial_;
   }
@@ -443,8 +496,11 @@ class CudfOrderByNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Most significant first.
   const std::vector<core::FieldAccessTypedExprPtr> sortingKeys_;
+  // One order for each sorting key.
   const std::vector<core::SortOrder> sortingOrders_;
+  // True when each driver sorts only its own input.
   const bool isPartial_;
 };
 
@@ -474,14 +530,17 @@ class CudfTopNNode : public CudfUnaryPlanNode {
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// The columns the rows are ordered by, most significant first.
   const std::vector<core::FieldAccessTypedExprPtr>& sortingKeys() const {
     return sortingKeys_;
   }
 
+  /// One order for each sorting key.
   const std::vector<core::SortOrder>& sortingOrders() const {
     return sortingOrders_;
   }
 
+  /// The number of rows to keep.
   int64_t count() const {
     return count_;
   }
@@ -490,6 +549,7 @@ class CudfTopNNode : public CudfUnaryPlanNode {
     return !isPartial_;
   }
 
+  /// Whether each driver keeps the first rows of its own input.
   bool isPartial() const {
     return isPartial_;
   }
@@ -497,9 +557,13 @@ class CudfTopNNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Most significant first.
   const std::vector<core::FieldAccessTypedExprPtr> sortingKeys_;
+  // One order for each sorting key.
   const std::vector<core::SortOrder> sortingOrders_;
+  // Positive.
   const int64_t count_;
+  // True when each driver keeps the first rows of its own input.
   const bool isPartial_;
 };
 
@@ -540,28 +604,35 @@ class CudfTopNRowNumberNode : public CudfUnaryPlanNode {
     return "CudfTopNRowNumber";
   }
 
+  /// The function that ranks the rows of a partition: row_number, rank or
+  /// dense_rank.
   core::TopNRowNumberNode::RankFunction rankFunction() const {
     return rankFunction_;
   }
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// Columns of the source. Empty when all rows are one partition.
   const std::vector<core::FieldAccessTypedExprPtr>& partitionKeys() const {
     return partitionKeys_;
   }
 
+  /// The columns the rows are ordered by, most significant first.
   const std::vector<core::FieldAccessTypedExprPtr>& sortingKeys() const {
     return sortingKeys_;
   }
 
+  /// One order for each sorting key.
   const std::vector<core::SortOrder>& sortingOrders() const {
     return sortingOrders_;
   }
 
+  /// The largest rank to keep in each partition.
   int32_t limit() const {
     return limit_;
   }
 
+  /// Whether the output has the rank column after the columns of the source.
   bool generateRowNumber() const {
     return generateRowNumber_;
   }
@@ -569,11 +640,17 @@ class CudfTopNRowNumberNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // row_number, rank or dense_rank.
   const core::TopNRowNumberNode::RankFunction rankFunction_;
+  // Empty when all rows are one partition.
   const std::vector<core::FieldAccessTypedExprPtr> partitionKeys_;
+  // Most significant first.
   const std::vector<core::FieldAccessTypedExprPtr> sortingKeys_;
+  // One order for each sorting key.
   const std::vector<core::SortOrder> sortingOrders_;
+  // Positive.
   const int32_t limit_;
+  // True when the output has the rank column.
   const bool generateRowNumber_;
 };
 
@@ -606,10 +683,12 @@ class CudfRowNumberNode : public CudfUnaryPlanNode {
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// Columns of the source. Empty when all rows are one partition.
   const std::vector<core::FieldAccessTypedExprPtr>& partitionKeys() const {
     return partitionKeys_;
   }
 
+  /// The largest row number to keep in each partition, if set.
   std::optional<int32_t> limit() const {
     return limit_;
   }
@@ -623,7 +702,9 @@ class CudfRowNumberNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Empty when all rows are one partition.
   const std::vector<core::FieldAccessTypedExprPtr> partitionKeys_;
+  // Unset keeps every row.
   const std::optional<int32_t> limit_;
 };
 
@@ -735,10 +816,12 @@ class CudfLimitNode : public CudfUnaryPlanNode {
     return "CudfLimit";
   }
 
+  /// The number of leading rows to skip.
   int64_t offset() const {
     return offset_;
   }
 
+  /// The number of rows to keep after the skipped ones.
   int64_t count() const {
     return count_;
   }
@@ -747,6 +830,7 @@ class CudfLimitNode : public CudfUnaryPlanNode {
     return !isPartial_;
   }
 
+  /// Whether the limit applies to each driver by itself.
   bool isPartial() const {
     return isPartial_;
   }
@@ -756,8 +840,11 @@ class CudfLimitNode : public CudfUnaryPlanNode {
     stream << "offset=" << offset_ << ", count=" << count_;
   }
 
+  // Rows to skip before the first kept row.
   const int64_t offset_;
+  // Positive.
   const int64_t count_;
+  // True when the limit applies to each driver by itself.
   const bool isPartial_;
 };
 
@@ -765,6 +852,7 @@ class CudfLimitNode : public CudfUnaryPlanNode {
 /// fewer, larger batches.
 class CudfBatchConcatNode : public CudfUnaryPlanNode {
  public:
+  /// The output has the type of 'source'.
   CudfBatchConcatNode(const core::PlanNodeId& id, core::PlanNodePtr source);
 
   core::PlanNodePtr withSources(
@@ -801,6 +889,9 @@ class CudfAssignUniqueIdNode : public CudfUnaryPlanNode {
     return "CudfAssignUniqueId";
   }
 
+  /// A number that differs between the tasks of a query. It goes into the
+  /// high bits of every ID, so that the IDs of two tasks never collide. The
+  /// operator takes the one of the task's plan fragment when that is set.
   int32_t taskUniqueId() const {
     return taskUniqueId_;
   }
@@ -810,6 +901,7 @@ class CudfAssignUniqueIdNode : public CudfUnaryPlanNode {
     stream << "taskUniqueId=" << taskUniqueId_;
   }
 
+  // Differs between the tasks of a query.
   const int32_t taskUniqueId_;
 };
 
@@ -836,6 +928,7 @@ class CudfMarkDistinctNode : public CudfUnaryPlanNode {
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// The columns whose combined value is marked on its first occurrence.
   const std::vector<core::FieldAccessTypedExprPtr>& distinctKeys() const {
     return distinctKeys_;
   }
@@ -843,6 +936,7 @@ class CudfMarkDistinctNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Columns of the source.
   const std::vector<core::FieldAccessTypedExprPtr> distinctKeys_;
 };
 
@@ -850,6 +944,7 @@ class CudfMarkDistinctNode : public CudfUnaryPlanNode {
 /// if its input is empty.
 class CudfEnforceSingleRowNode : public CudfUnaryPlanNode {
  public:
+  /// The output has the type of 'source'.
   CudfEnforceSingleRowNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source);
@@ -896,19 +991,25 @@ class CudfGroupIdNode : public CudfUnaryPlanNode {
     return "CudfGroupId";
   }
 
+  /// The output names of the grouping keys in each grouping set. A key that
+  /// a set leaves out is NULL in the copy for that set.
   const std::vector<std::vector<std::string>>& groupingSets() const {
     return groupingSets_;
   }
 
+  /// The input column and the output name of each grouping key.
   const std::vector<core::GroupIdNode::GroupingKeyInfo>& groupingKeyInfos()
       const {
     return groupingKeyInfos_;
   }
 
+  /// The columns that every copy carries unchanged for the aggregation
+  /// above.
   const std::vector<core::FieldAccessTypedExprPtr>& aggregationInputs() const {
     return aggregationInputs_;
   }
 
+  /// The number of leading output columns that are grouping keys.
   int32_t numGroupingKeys() const {
     return numGroupingKeys_;
   }
@@ -916,9 +1017,13 @@ class CudfGroupIdNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Output names of the grouping keys in each set.
   const std::vector<std::vector<std::string>> groupingSets_;
+  // Input column and output name of each grouping key.
   const std::vector<core::GroupIdNode::GroupingKeyInfo> groupingKeyInfos_;
+  // Carried unchanged into every copy.
   const std::vector<core::FieldAccessTypedExprPtr> aggregationInputs_;
+  // Leading output columns that are grouping keys.
   const int32_t numGroupingKeys_;
 };
 
@@ -959,28 +1064,35 @@ class CudfWindowNode : public CudfUnaryPlanNode {
     return "CudfWindow";
   }
 
+  /// The type of the source, whose columns come first in the output.
   const RowTypePtr& inputType() const {
     return sources_[0]->outputType();
   }
 
   std::vector<core::TypedExprPtr> comparisonKeys() const override;
 
+  /// Columns of the source. Empty when all rows are one partition.
   const std::vector<core::FieldAccessTypedExprPtr>& partitionKeys() const {
     return partitionKeys_;
   }
 
+  /// The order of the rows within a partition. May be empty.
   const std::vector<core::FieldAccessTypedExprPtr>& sortingKeys() const {
     return sortingKeys_;
   }
 
+  /// One order for each sorting key.
   const std::vector<core::SortOrder>& sortingOrders() const {
     return sortingOrders_;
   }
 
+  /// One function for each output column after the columns of the source.
   const std::vector<core::WindowNode::Function>& windowFunctions() const {
     return windowFunctions_;
   }
 
+  /// Whether the input is already sorted on the partition keys and then the
+  /// sorting keys, so that the operator does not sort it.
   bool inputsSorted() const {
     return inputsSorted_;
   }
@@ -988,10 +1100,15 @@ class CudfWindowNode : public CudfUnaryPlanNode {
  private:
   void addDetails(std::stringstream& stream) const override;
 
+  // Empty when all rows are one partition.
   const std::vector<core::FieldAccessTypedExprPtr> partitionKeys_;
+  // May be empty.
   const std::vector<core::FieldAccessTypedExprPtr> sortingKeys_;
+  // One order for each sorting key.
   const std::vector<core::SortOrder> sortingOrders_;
+  // In output column order, after the columns of the source.
   const std::vector<core::WindowNode::Function> windowFunctions_;
+  // True when the operator does not have to sort.
   const bool inputsSorted_;
 };
 
@@ -999,6 +1116,7 @@ class CudfWindowNode : public CudfUnaryPlanNode {
 /// CPU to the GPU.
 class CudfFromVeloxNode : public CudfPlanNode {
  public:
+  /// The output has the type of 'source'.
   CudfFromVeloxNode(const core::PlanNodeId& id, core::PlanNodePtr source)
       : CudfPlanNode(id), sources_{std::move(source)} {}
 
@@ -1024,6 +1142,7 @@ class CudfFromVeloxNode : public CudfPlanNode {
  private:
   void addDetails(std::stringstream& /* stream */) const override {}
 
+  // The one source, which produces Velox vectors.
   std::vector<core::PlanNodePtr> sources_;
 };
 
@@ -1031,6 +1150,7 @@ class CudfFromVeloxNode : public CudfPlanNode {
 /// GPU to the CPU.
 class CudfToVeloxNode : public CudfPlanNode {
  public:
+  /// The output has the type of 'source'.
   CudfToVeloxNode(const core::PlanNodeId& id, core::PlanNodePtr source)
       : CudfPlanNode(id), sources_{std::move(source)} {}
 
@@ -1056,6 +1176,7 @@ class CudfToVeloxNode : public CudfPlanNode {
  private:
   void addDetails(std::stringstream& /* stream */) const override {}
 
+  // The one source, which produces cuDF vectors.
   std::vector<core::PlanNodePtr> sources_;
 };
 

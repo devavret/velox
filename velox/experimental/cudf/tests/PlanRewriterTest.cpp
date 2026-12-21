@@ -17,8 +17,8 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
 #include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergConnector.h"
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
-#include "velox/experimental/cudf/exec/CudfPlanNodes.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/tests/utils/CudfPlanBuilder.h"
@@ -64,10 +64,10 @@ class PlanRewriterTest
     OperatorTestBase::SetUp();
     ::facebook::velox::window::prestosql::registerAllWindowFunctions();
     auto& config = CudfConfig::getInstance();
-    savedDriverAdapter_ = config.enableDriverAdapter;
+    savedDriverAdapter_ = config.driverAdapterEnabled;
     savedFallback_ = config.allowCpuFallback;
     savedConcat_ = config.concatOptimizationEnabled;
-    config.enableDriverAdapter = false;
+    config.driverAdapterEnabled = false;
     config.allowCpuFallback = true;
     config.concatOptimizationEnabled = false;
     registerCudf();
@@ -81,7 +81,7 @@ class PlanRewriterTest
   void TearDown() override {
     unregisterCudf();
     auto& config = CudfConfig::getInstance();
-    config.enableDriverAdapter = savedDriverAdapter_;
+    config.driverAdapterEnabled = savedDriverAdapter_;
     config.allowCpuFallback = savedFallback_;
     config.concatOptimizationEnabled = savedConcat_;
     input_.reset();
@@ -91,7 +91,7 @@ class PlanRewriterTest
 
   struct Sample {
     core::PlanNodePtr plan;
-    std::string physicalNode;
+    std::string cudfNode;
     std::string gpuOperator;
     // The driver count the task asks for. Above 1 only for plans that return
     // the same rows with any number of drivers.
@@ -382,7 +382,7 @@ class PlanRewriterTest
       bool useDriverAdapter,
       int32_t maxDrivers = 1) {
     unregisterCudf();
-    CudfConfig::getInstance().enableDriverAdapter = useDriverAdapter;
+    CudfConfig::getInstance().driverAdapterEnabled = useDriverAdapter;
     registerCudf();
     std::shared_ptr<::facebook::velox::exec::Task> task;
     auto queryCtx = core::QueryCtx::create(executor_.get());
@@ -409,7 +409,7 @@ class PlanRewriterTest
       // The rewriter cannot be used while the driver adapter is enabled, so
       // put back the setting of the fixture.
       unregisterCudf();
-      CudfConfig::getInstance().enableDriverAdapter = false;
+      CudfConfig::getInstance().driverAdapterEnabled = false;
       registerCudf();
     }
     return execution;
@@ -439,13 +439,13 @@ class PlanRewriterTest
   void expectCpuResults(
       const core::PlanNodePtr& plan,
       const Execution& legacy,
-      const Execution& physical,
+      const Execution& cudfPlan,
       int32_t maxDrivers = 1,
       bool ordered = false) {
     const auto reference = executeOnCpu(plan, maxDrivers);
     for (const auto& [path, results] :
          {std::pair{"driver adapter", legacy.results},
-          std::pair{"rewriter", physical.results}}) {
+          std::pair{"rewriter", cudfPlan.results}}) {
       SCOPED_TRACE(path);
       if (ordered) {
         ::facebook::velox::test::assertEqualVectors(reference, results);
@@ -467,7 +467,7 @@ class PlanRewriterTest
   bool savedConcat_;
 };
 
-TEST_F(PlanRewriterTest, everyAdapterHasPhysicalPlanCoverage) {
+TEST_F(PlanRewriterTest, adapterCoverage) {
   auto cases = samples();
   // Kept operators have no replacement node: their data boundaries are
   // exercised by scan classification, the merge/partition samples, ordinary
@@ -490,14 +490,13 @@ TEST_F(PlanRewriterTest, everyAdapterHasPhysicalPlanCoverage) {
       continue;
     }
     auto it = cases.find(adapter->name());
-    ASSERT_NE(it, cases.end())
-        << "Add a physical-plan coverage sample for this adapter";
+    ASSERT_NE(it, cases.end()) << "Add a coverage sample for this adapter";
     auto rewritten = rewriteToCudfPlan(it->second.plan, queryCtx_);
-    EXPECT_TRUE(containsNode(rewritten, it->second.physicalNode));
+    EXPECT_TRUE(containsNode(rewritten, it->second.cudfNode));
   }
 }
 
-TEST_F(PlanRewriterTest, loweringBuildsOverTheGivenSources) {
+TEST_F(PlanRewriterTest, loweringSources) {
   std::vector<core::PlanNodePtr> nodes;
   for (const auto& [name, sample] : samples()) {
     nodes.push_back(sample.plan);
@@ -583,7 +582,7 @@ TEST_F(PlanRewriterTest, loweringBuildsOverTheGivenSources) {
       "HashJoin nullAsValue is not supported by cuDF");
 }
 
-TEST_F(PlanRewriterTest, batchConcatGoesBelowAggregationAndJoinProbe) {
+TEST_F(PlanRewriterTest, batchConcat) {
   // TearDown() restores the setting.
   CudfConfig::getInstance().concatOptimizationEnabled = true;
   const auto cases = samples();
@@ -615,7 +614,7 @@ TEST_F(PlanRewriterTest, batchConcatGoesBelowAggregationAndJoinProbe) {
   }
 }
 
-TEST_F(PlanRewriterTest, allSupportedLocalPartitionKindsStayOnGpu) {
+TEST_F(PlanRewriterTest, localPartitionKinds) {
   for (int kind = 0; kind < 4; ++kind) {
     SCOPED_TRACE(kind);
     // Several batches and four drivers, so that the rows go to more than one
@@ -637,8 +636,8 @@ TEST_F(PlanRewriterTest, allSupportedLocalPartitionKindsStayOnGpu) {
                     .localGather()
                     .finalAggregation()
                     .planNode();
-    auto physical = rewriteToCudfPlan(plan, queryCtx_);
-    auto finalAggregation = physical->sources()[0];
+    auto cudfPlan = rewriteToCudfPlan(plan, queryCtx_);
+    auto finalAggregation = cudfPlan->sources()[0];
     ASSERT_TRUE(finalAggregation->is<CudfAggregationNode>());
     auto gather = finalAggregation->sources()[0];
     ASSERT_TRUE(gather->is<CudfLocalPartitionNode>());
@@ -659,21 +658,21 @@ TEST_F(PlanRewriterTest, allSupportedLocalPartitionKindsStayOnGpu) {
   }
 }
 
-TEST_F(PlanRewriterTest, physicalExecutionMatchesDriverAdapter) {
+TEST_F(PlanRewriterTest, matchesDriverAdapter) {
   // The samples whose plan returns its rows in order.
   const std::unordered_set<std::string> sorted{"OrderBy", "TopN", "LocalMerge"};
   for (const auto& [name, sample] : samples()) {
     SCOPED_TRACE(name);
     auto legacy = execute(sample.plan, true, sample.maxDrivers);
     ASSERT_TRUE(legacy.operators.contains(sample.gpuOperator));
-    auto physical = execute(sample.plan, false, sample.maxDrivers);
-    ASSERT_TRUE(physical.operators.contains(sample.gpuOperator));
+    auto cudfPlan = execute(sample.plan, false, sample.maxDrivers);
+    ASSERT_TRUE(cudfPlan.operators.contains(sample.gpuOperator));
     EXPECT_EQ(legacy.numDrivers, sample.maxDrivers);
-    EXPECT_EQ(physical.numDrivers, sample.maxDrivers);
+    EXPECT_EQ(cudfPlan.numDrivers, sample.maxDrivers);
     expectCpuResults(
         sample.plan,
         legacy,
-        physical,
+        cudfPlan,
         sample.maxDrivers,
         sorted.contains(name));
   }
@@ -683,11 +682,11 @@ TEST_F(PlanRewriterTest, cpuFallbackMatchesDriverAdapter) {
   for (const auto& [name, sample] : fallbackSamples()) {
     SCOPED_TRACE(name);
     auto legacy = execute(sample.plan, true);
-    auto physical = execute(sample.plan, false);
+    auto cudfPlan = execute(sample.plan, false);
     EXPECT_TRUE(legacy.operators.contains(sample.cpuOperator));
-    EXPECT_EQ(legacy.placement, physical.placement);
-    EXPECT_EQ(legacy.conversions, physical.conversions);
-    expectCpuResults(sample.plan, legacy, physical);
+    EXPECT_EQ(legacy.placement, cudfPlan.placement);
+    EXPECT_EQ(legacy.conversions, cudfPlan.conversions);
+    expectCpuResults(sample.plan, legacy, cudfPlan);
   }
 }
 
@@ -719,7 +718,7 @@ class HostFilterDescriptor final : public CudfPlanNodeDescriptor {
         node->id(), node->as<core::FilterNode>()->filter(), sources[0]);
   }
 };
-TEST_F(PlanRewriterTest, filterProjectPreservesCustomFilterContract) {
+TEST_F(PlanRewriterTest, customFilterContract) {
   registerCudfPlanNodeDescriptor(
       "host-filter-test", std::make_shared<HostFilterDescriptor>());
   SCOPE_EXIT {
@@ -741,9 +740,9 @@ TEST_F(PlanRewriterTest, filterProjectPreservesCustomFilterContract) {
     auto plan =
         PlanBuilder(custom, ids).project({"c0", "c1 + 1 AS x"}).planNode();
     auto queryCtx = core::QueryCtx::create(executor_.get());
-    auto physical = rewriteToCudfPlan(plan, queryCtx);
-    ASSERT_TRUE(physical->is<core::ProjectNode>());
-    auto retained = physical->sources()[0];
+    auto cudfPlan = rewriteToCudfPlan(plan, queryCtx);
+    ASSERT_TRUE(cudfPlan->is<core::ProjectNode>());
+    auto retained = cudfPlan->sources()[0];
     ASSERT_TRUE(retained->is<HostOnlyFilterNode>());
     EXPECT_EQ(retained->id(), custom->id());
     if (gpuSource) {
@@ -755,14 +754,14 @@ TEST_F(PlanRewriterTest, filterProjectPreservesCustomFilterContract) {
     }
 
     auto task =
-        AssertQueryBuilder(physical)
+        AssertQueryBuilder(cudfPlan)
             .queryCtx(queryCtx)
             .maxDrivers(1)
             .assertResults(makeRowVector(
                 {"c0", "x"},
                 {makeFlatVector<int64_t>({2, 3}),
                  makeFlatVector<int64_t>({21 + gpuSource, 41 + gpuSource})}));
-    bool foundCpuFilterProject = false;
+    bool foundCpuFilterProject{false};
     for (const auto& pipeline : task->taskStats().pipelineStats) {
       for (const auto& op : pipeline.operatorStats) {
         if (op.planNodeId == plan->id()) {
@@ -799,7 +798,7 @@ TEST_F(PlanRewriterTest, filterProjectPreservesCustomFilterContract) {
 
 // A subclass of a core plan node may add behaviour, so it does not run as the
 // cuDF plan node of its base class.
-TEST_F(PlanRewriterTest, subclassOfCoreNodeStaysOnCpu) {
+TEST_F(PlanRewriterTest, coreSubclass) {
   class CustomLimitNode final : public core::LimitNode {
    public:
     using core::LimitNode::LimitNode;
@@ -859,9 +858,9 @@ TEST_F(PlanRewriterTest, subclassOfCoreNodeStaysOnCpu) {
       "filter", filter->as<core::FilterNode>()->filter(), values);
   auto plan =
       PlanBuilder(customFilter, ids).project({"c0 + 1 AS x"}).planNode();
-  auto physical = rewriteToCudfPlan(plan, queryCtx_);
-  ASSERT_TRUE(physical->is<CudfToVeloxNode>());
-  auto project = physical->sources()[0]->as<CudfFilterProjectNode>();
+  auto cudfPlan = rewriteToCudfPlan(plan, queryCtx_);
+  ASSERT_TRUE(cudfPlan->is<CudfToVeloxNode>());
+  auto project = cudfPlan->sources()[0]->as<CudfFilterProjectNode>();
   ASSERT_NE(project, nullptr);
   ASSERT_TRUE(project->sources()[0]->is<CudfFromVeloxNode>());
   EXPECT_EQ(project->sources()[0]->sources()[0], customFilter);
@@ -875,10 +874,10 @@ TEST_F(PlanRewriterTest, subclassOfCoreNodeStaysOnCpu) {
 }
 
 // A key of a type with custom comparison keeps the node on the CPU: cuDF
-// would hash, compare or sort its physical value. Only the columns that a key
+// would hash, compare or sort its cudfPlan value. Only the columns that a key
 // reads count, and each row here also has a custom comparison column that no
 // key reads.
-TEST_F(PlanRewriterTest, customComparisonKeysStayOnCpu) {
+TEST_F(PlanRewriterTest, customComparisonKeys) {
   const auto customType =
       ::facebook::velox::test::BIGINT_TYPE_WITH_CUSTOM_COMPARISON();
   // Returns plans that each have 'keyType' in exactly one list of keys and
@@ -953,7 +952,7 @@ TEST_F(PlanRewriterTest, customComparisonKeysStayOnCpu) {
 
 // The cuDF nested loop join fills only probe columns and the match column of
 // a left semi project join, and core accepts build columns in that output.
-TEST_F(PlanRewriterTest, semiProjectBuildColumnStaysOnCpu) {
+TEST_F(PlanRewriterTest, semiProjectBuildColumn) {
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   const auto source = [&](const std::string& name) {
     return PlanBuilder(ids)
@@ -988,7 +987,7 @@ TEST_F(PlanRewriterTest, semiProjectBuildColumnStaysOnCpu) {
 // does not support, so the rewrite fails and does not leave the node on the
 // CPU. core::LocalMergeNode does not check its sorting orders, and LocalMerge
 // reads one for each sorting key.
-TEST_F(PlanRewriterTest, localMergeWithMissingSortingOrderIsRejected) {
+TEST_F(PlanRewriterTest, localMergeSortingOrders) {
   auto field = [](const std::string& name) {
     return std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), name);
   };
@@ -1005,7 +1004,7 @@ TEST_F(PlanRewriterTest, localMergeWithMissingSortingOrderIsRejected) {
 
 // FilterProject does not run a lazy dereference over a filter on the CPU
 // either, so the rewrite fails for the pair.
-TEST_F(PlanRewriterTest, lazyDereferenceOverFilterIsRejected) {
+TEST_F(PlanRewriterTest, lazyDereferenceOverFilter) {
   auto filter = PlanBuilder().values({input_}).filter("c0 > 1").planNode();
   auto lazy = std::make_shared<core::LazyDereferenceNode>(
       "lazy",
@@ -1020,7 +1019,7 @@ TEST_F(PlanRewriterTest, lazyDereferenceOverFilterIsRejected) {
 
 // A fixed point runs its nested plans as subtasks, and the rewriter does not
 // rewrite them, so it fails a plan that has one anywhere.
-TEST_F(PlanRewriterTest, fixedPointIsRejected) {
+TEST_F(PlanRewriterTest, fixedPoint) {
   const auto schema = ROW("x", BIGINT());
   const auto fixedPoint = std::make_shared<core::FixedPointNode>(
       "fixed_point",
@@ -1050,7 +1049,7 @@ TEST_F(PlanRewriterTest, fixedPointIsRejected) {
   }
 }
 
-TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
+TEST_F(PlanRewriterTest, cpuNodesRebuilt) {
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   auto gpuRegion = [&] {
     return PlanBuilder(ids).values({input_}).project({"c0", "c1 + 1 AS c1"});
@@ -1152,28 +1151,28 @@ TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
 
   auto checkRewrite = [&](const core::PlanNodePtr& plan) {
     SCOPED_TRACE(plan->name());
-    auto physical = rewriteToCudfPlan(plan, queryCtx_);
-    EXPECT_EQ(physical->id(), plan->id());
-    EXPECT_TRUE(typeid(*physical) == typeid(*plan));
-    for (const auto& source : physical->sources()) {
+    auto cudfPlan = rewriteToCudfPlan(plan, queryCtx_);
+    EXPECT_EQ(cudfPlan->id(), plan->id());
+    EXPECT_TRUE(typeid(*cudfPlan) == typeid(*plan));
+    for (const auto& source : cudfPlan->sources()) {
       EXPECT_TRUE(source->is<CudfToVeloxNode>());
     }
-    return physical;
+    return cudfPlan;
   };
   for (const auto& plan : executable) {
     checkRewrite(plan);
     auto legacy = execute(plan, true);
-    auto physical = execute(plan, false);
-    EXPECT_EQ(legacy.placement, physical.placement);
-    expectCpuResults(plan, legacy, physical);
+    auto cudfPlan = execute(plan, false);
+    EXPECT_EQ(legacy.placement, cudfPlan.placement);
+    expectCpuResults(plan, legacy, cudfPlan);
   }
   for (const auto& plan : planOnly) {
-    auto physical = checkRewrite(plan);
-    if (const auto* rpc = dynamic_cast<const core::RPCNode*>(physical.get())) {
+    auto cudfPlan = checkRewrite(plan);
+    if (const auto* rpc = dynamic_cast<const core::RPCNode*>(cudfPlan.get())) {
       EXPECT_EQ(rpc->executionPhase(), "SUBMIT");
     }
     if (const auto* pythonCall =
-            dynamic_cast<const core::PythonCallNode*>(physical.get())) {
+            dynamic_cast<const core::PythonCallNode*>(cudfPlan.get())) {
       EXPECT_EQ(pythonCall->environmentUri(), pythonCallPlan->environmentUri());
       EXPECT_EQ(pythonCall->pythonVersion(), pythonCallPlan->pythonVersion());
       EXPECT_TRUE(pythonCall->functions() == pythonCallPlan->functions());
@@ -1204,10 +1203,10 @@ TEST_F(PlanRewriterTest, cpuNodesAboveGpuRegionsAreRebuilt) {
     auto cpuQueryCtx = core::QueryCtx::create(
         executor_.get(),
         core::QueryConfig({{CudfConfig::kCudfEnabled, "false"}}));
-    auto physical = rewriteToCudfPlan(lazy, cpuQueryCtx);
-    EXPECT_TRUE(typeid(*physical) == typeid(core::LazyDereferenceNode));
-    ASSERT_EQ(physical->sources().size(), 1);
-    EXPECT_TRUE(physical->sources()[0]->is<CudfToVeloxNode>());
+    auto cudfPlan = rewriteToCudfPlan(lazy, cpuQueryCtx);
+    EXPECT_TRUE(typeid(*cudfPlan) == typeid(core::LazyDereferenceNode));
+    ASSERT_EQ(cudfPlan->sources().size(), 1);
+    EXPECT_TRUE(cudfPlan->sources()[0]->is<CudfToVeloxNode>());
   }
 
   // An unregistered subclass of a core node is rejected rather than sliced to
@@ -1245,14 +1244,14 @@ TEST_F(PlanRewriterTest, aggregationVariants) {
             "CudfDistinctSINGLE"}}) {
     SCOPED_TRACE(sample.gpuOperator);
     auto legacy = execute(sample.plan, true);
-    auto physical = execute(sample.plan, false);
+    auto cudfPlan = execute(sample.plan, false);
     ASSERT_TRUE(legacy.operators.contains(sample.gpuOperator));
-    ASSERT_TRUE(physical.operators.contains(sample.gpuOperator));
-    expectCpuResults(sample.plan, legacy, physical);
+    ASSERT_TRUE(cudfPlan.operators.contains(sample.gpuOperator));
+    expectCpuResults(sample.plan, legacy, cudfPlan);
   }
 }
 
-TEST_F(PlanRewriterTest, partitionedOutputPreservesRewrittenChildren) {
+TEST_F(PlanRewriterTest, partitionedOutput) {
   auto plan = PlanBuilder()
                   .values({input_})
                   .project({"c0", "c1 + 1 AS x"})
@@ -1264,7 +1263,7 @@ TEST_F(PlanRewriterTest, partitionedOutputPreservesRewrittenChildren) {
   EXPECT_TRUE(containsNode(rewritten, "CudfFilterProject"));
 }
 
-TEST_F(PlanRewriterTest, cpuFallbackPreservesGpuRegions) {
+TEST_F(PlanRewriterTest, cpuFallbackRegions) {
   auto arrays = makeRowVector(
       {"c0", "a"},
       {makeFlatVector<int64_t>({1, 2, 3}),
@@ -1282,9 +1281,9 @@ TEST_F(PlanRewriterTest, cpuFallbackPreservesGpuRegions) {
                     .project({"c0", "c1", "gid"})
                     .planNode();
   for (const auto& plan : {unnest, expand}) {
-    auto physical = rewriteToCudfPlan(plan, queryCtx_);
-    ASSERT_TRUE(physical->is<CudfToVeloxNode>());
-    auto project = physical->sources()[0];
+    auto cudfPlan = rewriteToCudfPlan(plan, queryCtx_);
+    ASSERT_TRUE(cudfPlan->is<CudfToVeloxNode>());
+    auto project = cudfPlan->sources()[0];
     ASSERT_TRUE(project->is<CudfFilterProjectNode>());
     auto upload = project->sources()[0];
     ASSERT_TRUE(upload->is<CudfFromVeloxNode>());
@@ -1300,7 +1299,7 @@ TEST_F(PlanRewriterTest, cpuFallbackPreservesGpuRegions) {
   }
 }
 
-TEST_F(PlanRewriterTest, bothGpuConnectorsNeedOutputConversion) {
+TEST_F(PlanRewriterTest, gpuConnectors) {
   auto properties = std::make_shared<config::ConfigBase>(
       std::unordered_map<std::string, std::string>{});
   const std::string hiveId = "plan-rewriter-hive";

@@ -29,7 +29,7 @@ namespace facebook::velox::cudf_velox {
 /// memory or cuDF vectors in GPU memory.
 enum class VectorRepresentation { kVelox, kCudf };
 
-/// Describes the implementation selected by a physical node, independently
+/// Describes the implementation selected by a cuDF plan node, independently
 /// of whether its operator launches GPU kernels.
 struct CudfPlanNodeTraits {
   /// What the node takes from each source, in source order.
@@ -55,7 +55,7 @@ class CudfPlanNode : public core::PlanNode {
   /// Returns what this node takes from each source and what it produces.
   virtual CudfPlanNodeTraits cudfTraits() const = 0;
 
-  /// Returns the same physical operation with the supplied sources. Retains
+  /// Returns the same operation with the supplied sources. Retains
   /// its ID, dynamic type, expressions, and declared output schema. Each
   /// source must have the type of the source it replaces: the node was checked
   /// against those types when it was built. A node over other input types is a

@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 #include "velox/experimental/cudf/exec/CudfAggregation.h"
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfFilterProject.h"
 #include "velox/experimental/cudf/exec/CudfPlanNode.h"
-#include "velox/experimental/cudf/exec/CudfPlanNodes.h"
-#include "velox/experimental/cudf/exec/GpuPlacement.h"
+#include "velox/experimental/cudf/exec/TableScanPlacement.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/AstExpressionUtils.h"
 #include "velox/experimental/cudf/expression/AstUtils.h"
@@ -1331,8 +1331,8 @@ std::optional<CudfPlanNodeTraits> customCudfPlanNodeTraits(
     const core::PlanNodePtr& node,
     const core::QueryCtx& queryCtx) {
   std::optional<CudfPlanNodeTraits> traits;
-  if (auto* physical = dynamic_cast<const CudfPlanNode*>(node.get())) {
-    traits = physical->cudfTraits();
+  if (auto* cudfNode = dynamic_cast<const CudfPlanNode*>(node.get())) {
+    traits = cudfNode->cudfTraits();
   } else if (
       dynamic_cast<const CudfLocalPartitionNode*>(node.get()) ||
       dynamic_cast<const CudfLocalMergeNode*>(node.get())) {
@@ -1406,8 +1406,8 @@ core::PlanNodePtr rebuildCustomCudfPlanNode(
   }
   checkReplacementSources(*node, sources);
   core::PlanNodePtr rebuilt;
-  if (auto* physical = dynamic_cast<const CudfPlanNode*>(node.get())) {
-    rebuilt = physical->withSources(sources);
+  if (auto* cudfNode = dynamic_cast<const CudfPlanNode*>(node.get())) {
+    rebuilt = cudfNode->withSources(sources);
   } else if (
       auto* partition =
           dynamic_cast<const CudfLocalPartitionNode*>(node.get())) {

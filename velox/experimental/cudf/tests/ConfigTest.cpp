@@ -58,15 +58,15 @@ TEST(ConfigTest, cudfConfig) {
   ASSERT_EQ(config.batchSizeMinBytes.value(), 2'147'483'648);
 }
 
-TEST(ConfigTest, physicalPlanSettings) {
+TEST(ConfigTest, cudfPlanSettings) {
   CudfConfig config;
-  EXPECT_TRUE(config.enableDriverAdapter);
+  EXPECT_TRUE(config.driverAdapterEnabled);
   EXPECT_FALSE(config.maxDrivers.has_value());
 
   config.initialize(
       {{CudfConfig::kCudfDriverAdapterEnabled, "false"},
        {CudfConfig::kCudfMaxDrivers, "4"}});
-  EXPECT_FALSE(config.enableDriverAdapter);
+  EXPECT_FALSE(config.driverAdapterEnabled);
   EXPECT_EQ(config.maxDrivers, 4);
 
   auto initializeMaxDrivers = [](const char* value) {

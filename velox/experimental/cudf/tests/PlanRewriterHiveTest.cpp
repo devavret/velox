@@ -15,7 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
-#include "velox/experimental/cudf/exec/CudfPlanNodes.h"
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
 #include "velox/experimental/cudf/tests/utils/CudfPlanBuilder.h"
 
@@ -49,8 +49,8 @@ class PlanRewriterHiveTest
   }
 
   void SetUp() override {
-    savedDriverAdapter_ = CudfConfig::getInstance().enableDriverAdapter;
-    CudfConfig::getInstance().enableDriverAdapter = false;
+    savedDriverAdapter_ = CudfConfig::getInstance().driverAdapterEnabled;
+    CudfConfig::getInstance().driverAdapterEnabled = false;
     CudfHiveConnectorTestBase::SetUp();
     queryCtx_ = core::QueryCtx::create(executor_.get());
   }
@@ -58,7 +58,7 @@ class PlanRewriterHiveTest
   void TearDown() override {
     queryCtx_.reset();
     CudfHiveConnectorTestBase::TearDown();
-    CudfConfig::getInstance().enableDriverAdapter = savedDriverAdapter_;
+    CudfConfig::getInstance().driverAdapterEnabled = savedDriverAdapter_;
   }
 
   // The session that each test rewrites and runs its plans with.
@@ -68,7 +68,7 @@ class PlanRewriterHiveTest
   bool savedDriverAdapter_;
 };
 
-TEST_F(PlanRewriterHiveTest, gpuScanFeedsGpuNodesDirectly) {
+TEST_F(PlanRewriterHiveTest, gpuScan) {
   auto rowType = ROW({"c0", "c1"}, BIGINT());
   auto vectors = makeVectors(rowType, 4, 1'000);
   auto file = common::testutil::TempFilePath::create();
@@ -87,16 +87,16 @@ TEST_F(PlanRewriterHiveTest, gpuScanFeedsGpuNodesDirectly) {
                   .filter("c0 > 0")
                   .singleAggregation({}, {"count(c0)", "min(c1)", "max(c1)"})
                   .planNode();
-  auto physical = rewriteToCudfPlan(plan, queryCtx_);
-  ASSERT_TRUE(physical->is<CudfToVeloxNode>());
-  auto aggregation = physical->sources()[0];
+  auto cudfPlan = rewriteToCudfPlan(plan, queryCtx_);
+  ASSERT_TRUE(cudfPlan->is<CudfToVeloxNode>());
+  auto aggregation = cudfPlan->sources()[0];
   ASSERT_TRUE(aggregation->is<CudfAggregationNode>());
   auto filter = aggregation->sources()[0];
   ASSERT_TRUE(filter->is<CudfFilterProjectNode>());
   EXPECT_TRUE(filter->sources()[0]->is<core::TableScanNode>());
 
   auto task = ::facebook::velox::exec::test::AssertQueryBuilder(
-                  physical, duckDbQueryRunner_)
+                  cudfPlan, duckDbQueryRunner_)
                   .queryCtx(queryCtx_)
                   .splits(makeCudfHiveConnectorSplits({file}))
                   .assertResults(
@@ -116,7 +116,7 @@ TEST_F(PlanRewriterHiveTest, gpuScanFeedsGpuNodesDirectly) {
 // The lookup side of an index lookup join is not a pipeline: the join reads
 // the table handle of that scan. The rewriter leaves the scan as it is, even
 // when the scan would run on the GPU by itself.
-TEST_F(PlanRewriterHiveTest, indexLookupSourceStaysAsIs) {
+TEST_F(PlanRewriterHiveTest, indexLookupSource) {
   auto lookupType = ROW({"u0", "u1"}, BIGINT());
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   auto lookupScan = std::dynamic_pointer_cast<const core::TableScanNode>(
@@ -142,12 +142,12 @@ TEST_F(PlanRewriterHiveTest, indexLookupSourceStaysAsIs) {
               {"k"}, {"u0"}, lookupScan, {}, "", false, {"k", "c1", "u1"})
           .planNode();
   // The join itself has no cuDF plan node.
-  auto physical = rewriteToCudfPlan(
+  auto cudfPlan = rewriteToCudfPlan(
       plan,
       core::QueryCtx::create(
           nullptr,
           core::QueryConfig({{CudfConfig::kCudfAllowCpuFallback, "true"}})));
-  const auto* join = physical->as<core::IndexLookupJoinNode>();
+  const auto* join = cudfPlan->as<core::IndexLookupJoinNode>();
   ASSERT_NE(join, nullptr);
   EXPECT_EQ(join->lookupSource(), lookupScan);
   ASSERT_TRUE(join->sources()[0]->is<CudfToVeloxNode>());
@@ -157,7 +157,7 @@ TEST_F(PlanRewriterHiveTest, indexLookupSourceStaysAsIs) {
 // The join evaluates the remaining filter of its lookup table on the CPU, so
 // a filter the cuDF data source cannot fold under legacy_cast does not stop
 // the rewrite. The same scan as a pipeline of its own is rejected.
-TEST_F(PlanRewriterHiveTest, indexLookupSourceWithLegacyCastFilter) {
+TEST_F(PlanRewriterHiveTest, indexLookupLegacyCast) {
   auto lookupType = ROW({{"u0", BIGINT()}, {"u1", VARCHAR()}});
   auto ids = std::make_shared<core::PlanNodeIdGenerator>();
   auto lookupScan = std::dynamic_pointer_cast<const core::TableScanNode>(
@@ -190,8 +190,8 @@ TEST_F(PlanRewriterHiveTest, indexLookupSourceWithLegacyCastFilter) {
           .indexLookupJoin(
               {"k"}, {"u0"}, lookupScan, {}, "", false, {"k", "c1", "u1"})
           .planNode();
-  auto physical = rewriteToCudfPlan(plan, queryCtx);
-  const auto* join = physical->as<core::IndexLookupJoinNode>();
+  auto cudfPlan = rewriteToCudfPlan(plan, queryCtx);
+  const auto* join = cudfPlan->as<core::IndexLookupJoinNode>();
   ASSERT_NE(join, nullptr);
   EXPECT_EQ(join->lookupSource(), lookupScan);
   EXPECT_TRUE(join->sources()[0]->is<CudfToVeloxNode>());
@@ -201,7 +201,7 @@ TEST_F(PlanRewriterHiveTest, indexLookupSourceWithLegacyCastFilter) {
 // legacy_cast changes, so a scan it would read is rejected whether or not CPU
 // fallback is allowed. A scan it cannot read anyway, here for a MAP column,
 // stays on the CPU.
-TEST_F(PlanRewriterHiveTest, legacyCastFilterOnScan) {
+TEST_F(PlanRewriterHiveTest, scanLegacyCast) {
   auto scan = [&](const RowTypePtr& rowType) {
     return PlanBuilder(pool_.get())
         .startTableScan()
@@ -241,7 +241,7 @@ TEST_F(PlanRewriterHiveTest, legacyCastFilterOnScan) {
 // A right or full join emits the build rows that no probe row matched. With a
 // grouped probe and an ungrouped build, every split group would emit them
 // again, so the task refuses such a join, as it does for a core hash join.
-TEST_F(PlanRewriterHiveTest, hashJoinWithMixedGroupedExecution) {
+TEST_F(PlanRewriterHiveTest, mixedGroupedExecution) {
   auto rowType = ROW({"c0", "c1"}, BIGINT());
   auto file = common::testutil::TempFilePath::create();
   writeToFile(file->getPath(), makeVectors(rowType, 2, 100));
@@ -275,8 +275,8 @@ TEST_F(PlanRewriterHiveTest, hashJoinWithMixedGroupedExecution) {
                 {"c0", "u1"},
                 joinType)
             .planNode();
-    auto physical = rewriteToCudfPlan(plan, queryCtx_);
-    EXPECT_TRUE(physical->sources()[0]->is<CudfHashJoinNode>());
+    auto cudfPlan = rewriteToCudfPlan(plan, queryCtx_);
+    EXPECT_TRUE(cudfPlan->sources()[0]->is<CudfHashJoinNode>());
 
     constexpr int32_t kNumSplitGroups{2};
     std::vector<::facebook::velox::exec::Split> probeSplits;
@@ -284,7 +284,7 @@ TEST_F(PlanRewriterHiveTest, hashJoinWithMixedGroupedExecution) {
       probeSplits.emplace_back(
           makeCudfHiveConnectorSplit(file->getPath()), group);
     }
-    return AssertQueryBuilder(physical)
+    return AssertQueryBuilder(cudfPlan)
         .queryCtx(queryCtx_)
         .splits(probeScanId, std::move(probeSplits))
         .splits(buildScanId, {makeCudfHiveConnectorSplit(file->getPath())})
@@ -304,7 +304,7 @@ TEST_F(PlanRewriterHiveTest, hashJoinWithMixedGroupedExecution) {
       "Hash join currently does not support mixed grouped execution for join type FULL");
 }
 
-TEST_F(PlanRewriterHiveTest, scanWithUnsupportedRemainingFilterStaysOnCpu) {
+TEST_F(PlanRewriterHiveTest, unsupportedRemainingFilter) {
   auto rowType = ROW({"c0", "c1"}, BIGINT());
   auto vectors = makeVectors(rowType, 4, 1'000);
   auto file = common::testutil::TempFilePath::create();
@@ -336,16 +336,16 @@ TEST_F(PlanRewriterHiveTest, scanWithUnsupportedRemainingFilterStaysOnCpu) {
       executor_.get(),
       core::QueryConfig({{CudfConfig::kCudfAllowCpuFallback, "true"}}));
 
-  auto physical = rewriteToCudfPlan(plan, queryCtx_);
-  ASSERT_TRUE(physical->is<CudfToVeloxNode>());
-  auto aggregation = physical->sources()[0];
+  auto cudfPlan = rewriteToCudfPlan(plan, queryCtx_);
+  ASSERT_TRUE(cudfPlan->is<CudfToVeloxNode>());
+  auto aggregation = cudfPlan->sources()[0];
   ASSERT_TRUE(aggregation->is<CudfAggregationNode>());
   auto conversion = aggregation->sources()[0];
   ASSERT_TRUE(conversion->is<CudfFromVeloxNode>());
   EXPECT_TRUE(conversion->sources()[0]->is<core::TableScanNode>());
 
   ::facebook::velox::exec::test::AssertQueryBuilder(
-      physical, duckDbQueryRunner_)
+      cudfPlan, duckDbQueryRunner_)
       .queryCtx(queryCtx_)
       .splits(makeCudfHiveConnectorSplits({file}))
       .assertResults(
@@ -355,7 +355,7 @@ TEST_F(PlanRewriterHiveTest, scanWithUnsupportedRemainingFilterStaysOnCpu) {
 // The cuDF connectors read cudf.enabled from the session properties of the
 // catalog. The rewriter asks the connector, so it places the scan the way the
 // connector reads it.
-TEST_F(PlanRewriterHiveTest, catalogWithCudfDisabledScansOnCpu) {
+TEST_F(PlanRewriterHiveTest, catalogCudfDisabled) {
   auto rowType = ROW({"c0", "c1"}, BIGINT());
   auto vectors = makeVectors(rowType, 4, 1'000);
   auto file = common::testutil::TempFilePath::create();
@@ -381,16 +381,16 @@ TEST_F(PlanRewriterHiveTest, catalogWithCudfDisabledScansOnCpu) {
             std::unordered_map<std::string, std::string>{
                 {CudfConfig::kCudfEnabled, "false"}})}});
 
-  auto physical = rewriteToCudfPlan(plan, queryCtx_);
-  ASSERT_TRUE(physical->is<CudfToVeloxNode>());
-  auto aggregation = physical->sources()[0];
+  auto cudfPlan = rewriteToCudfPlan(plan, queryCtx_);
+  ASSERT_TRUE(cudfPlan->is<CudfToVeloxNode>());
+  auto aggregation = cudfPlan->sources()[0];
   ASSERT_TRUE(aggregation->is<CudfAggregationNode>());
   auto conversion = aggregation->sources()[0];
   ASSERT_TRUE(conversion->is<CudfFromVeloxNode>());
   EXPECT_TRUE(conversion->sources()[0]->is<core::TableScanNode>());
 
   ::facebook::velox::exec::test::AssertQueryBuilder(
-      physical, duckDbQueryRunner_)
+      cudfPlan, duckDbQueryRunner_)
       .queryCtx(queryCtx_)
       .splits(makeCudfHiveConnectorSplits({file}))
       .assertResults("SELECT count(c0), min(c1), max(c1) FROM tmp");
@@ -398,7 +398,7 @@ TEST_F(PlanRewriterHiveTest, catalogWithCudfDisabledScansOnCpu) {
 
 // A query that turns cuDF off has to turn it off for each catalog it reads
 // too. The driver adapter raises the same error.
-TEST_F(PlanRewriterHiveTest, queryWithCudfDisabledRejectsGpuCatalog) {
+TEST_F(PlanRewriterHiveTest, queryCudfDisabled) {
   auto rowType = ROW({"c0", "c1"}, BIGINT());
   auto plan = PlanBuilder(pool_.get())
                   .startTableScan()

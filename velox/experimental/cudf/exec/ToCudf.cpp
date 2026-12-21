@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfLocalMerge.h"
@@ -23,12 +24,11 @@
 #include "velox/experimental/cudf/exec/CudfOperator.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodeDefinitions.h"
 #include "velox/experimental/cudf/exec/CudfPlanNodeTranslator.h"
-#include "velox/experimental/cudf/exec/CudfPlanNodes.h"
 #include "velox/experimental/cudf/exec/GpuCapabilities.h"
-#include "velox/experimental/cudf/exec/GpuPlacement.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/PrestoAggregateFunctions.h"
+#include "velox/experimental/cudf/exec/TableScanPlacement.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/AstExpression.h"
@@ -492,10 +492,10 @@ void registerCudf() {
     return;
   }
 
-  // The physical-plan path does not depend on the legacy operator-adapter
-  // registry. Keep it entirely out of that path so missing plan-node coverage
+  // A plan of cuDF plan nodes does not depend on the legacy operator-adapter
+  // registry. Keep the registry out of such plans so missing plan-node coverage
   // cannot be hidden by post-planning replacement.
-  if (CudfConfig::getInstance().enableDriverAdapter) {
+  if (CudfConfig::getInstance().driverAdapterEnabled) {
     registerAllOperatorAdapters();
   }
 
@@ -545,24 +545,24 @@ void registerCudf() {
   exec::Operator::registerOperator(
       std::make_unique<CudfNestedLoopJoinBridgeTranslator>());
   CudfDriverAdapter cda;
-  if (CudfConfig::getInstance().enableDriverAdapter) {
+  if (CudfConfig::getInstance().driverAdapterEnabled) {
     exec::DriverAdapter cudfAdapter{
         kCudfAdapterName,
         [](const core::PlanFragment& fragment) {
-          const auto* physical = core::PlanNode::findFirstNode(
+          const auto* cudfNode = core::PlanNode::findFirstNode(
               fragment.planNode.get(), [](const core::PlanNode* node) {
                 return dynamic_cast<const CudfPlanNode*>(node) ||
                     dynamic_cast<const CudfLocalPartitionNode*>(node) ||
                     dynamic_cast<const CudfLocalMergeNode*>(node);
               });
           VELOX_USER_CHECK(
-              physical == nullptr,
-              "Disable cudf.driver_adapter_enabled before executing physical cuDF plans");
+              cudfNode == nullptr,
+              "Disable cudf.driver_adapter_enabled before executing cuDF plans");
         },
         cda};
     exec::DriverFactory::registerAdapter(cudfAdapter);
   }
-  if (!CudfConfig::getInstance().enableDriverAdapter) {
+  if (!CudfConfig::getInstance().driverAdapterEnabled) {
     // These explicit nodes require mechanical replacement until LocalPlanner
     // exposes custom local-boundary construction. This is not optional: the
     // built-in operators cannot consume CudfVectors.
@@ -635,7 +635,7 @@ void CudfConfig::initialize(
     enabled = folly::to<bool>(config[kCudfEnabled]);
   }
   if (config.find(kCudfDriverAdapterEnabled) != config.end()) {
-    enableDriverAdapter = folly::to<bool>(config[kCudfDriverAdapterEnabled]);
+    driverAdapterEnabled = folly::to<bool>(config[kCudfDriverAdapterEnabled]);
   }
   if (config.find(kCudfMaxDrivers) != config.end()) {
     const auto value = folly::to<int32_t>(config[kCudfMaxDrivers]);

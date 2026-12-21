@@ -294,7 +294,7 @@ TEST_F(HashJoinTest, countStarOverLikeFilterSpanningBothSidesJoin) {
 // With nullAsValue, NULL join keys match each other, as EXCEPT and INTERSECT
 // need. The cuDF join treats NULL keys as unequal, so such a join stays on the
 // CPU.
-TEST_F(HashJoinTest, nullAsValueJoinStaysOnCpu) {
+TEST_F(HashJoinTest, nullAsValue) {
   // (1, null) is on both sides. (2, 3) has no match, because the build side
   // has (2, 4).
   auto probe = makeRowVector(
@@ -355,7 +355,7 @@ TEST_F(HashJoinTest, nullAsValueJoinStaysOnCpu) {
 
 // A full, semi or anti join applies its filter only as a cuDF AST. A filter
 // that cannot run as one keeps the join on the CPU.
-TEST_F(HashJoinTest, joinThatNeedsAstFilterStaysOnCpu) {
+TEST_F(HashJoinTest, astFilter) {
   auto probe = makeRowVector(
       {"k", "t_val"},
       {makeFlatVector<int32_t>({1, 2, 2, 3}),

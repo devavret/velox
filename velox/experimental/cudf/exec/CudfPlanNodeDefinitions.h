@@ -15,7 +15,7 @@
  */
 #pragma once
 
-#include "velox/experimental/cudf/exec/CudfPlanNodes.h"
+#include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
 
 #include "velox/core/PlanNode.h"
 #include "velox/core/QueryCtx.h"

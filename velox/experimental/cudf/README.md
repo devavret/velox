@@ -8,7 +8,7 @@ Velox-cuDF implements the Velox [DriverAdapter](https://github.com/facebookincub
 
 For more information please refer to our blog: "[Extending Velox - GPU Acceleration with cuDF](https://velox-lib.io/blog/extending-velox-with-cudf)."
 
-Velox-cuDF can also run plans of explicit cuDF plan nodes, which select GPU execution before Velox builds drivers. See [Explicit cuDF physical plans](docs/physical_plans.md).
+Velox-cuDF can also run plans of explicit cuDF plan nodes, which select GPU execution before Velox builds drivers. See [Explicit cuDF plans](docs/physical_plans.md).
 
 ## Getting started with Velox-cuDF
 
