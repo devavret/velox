@@ -49,7 +49,7 @@ class CudfPlanNode : public core::PlanNode {
   /// cuDF plan nodes cannot be serialized yet. Throws rather than writing
   /// only the name, ID and sources that the base class knows.
   folly::dynamic serialize() const override {
-    VELOX_UNSUPPORTED("{} plan node is not serializable", name());
+    VELOX_UNSUPPORTED("cuDF plan node is not serializable: {}", name());
   }
 
   /// Returns what this node takes from each source and what it produces.

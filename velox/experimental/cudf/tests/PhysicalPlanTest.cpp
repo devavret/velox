@@ -290,7 +290,7 @@ TEST_F(PhysicalPlanTest, representations) {
           std::make_shared<NativeGpuNode>("native", values()),
           *queryCtx_,
           Kind::kCudf),
-      "Vector representation mismatch at source 0 of NativeGpuForward (native): node takes cuDF vectors, source produces Velox vectors");
+      "Vector representation mismatch: source 0 of NativeGpuForward (native), node takes cuDF vectors, source produces Velox vectors");
   VELOX_ASSERT_THROW(
       validateCudfPlan(upload, *queryCtx_),
       "Plan output does not match the requested task representation: task takes Velox vectors, plan produces cuDF vectors");
@@ -334,7 +334,7 @@ TEST_F(PhysicalPlanTest, sessionSettings) {
     validateCudfPlan(cudfPlan, *queryCtx_);
     VELOX_ASSERT_USER_THROW(
         validateCudfPlan(cudfPlan, *legacyCastCtx),
-        "cuDF cannot run plan node CudfFilterProject (1): FilterProject projections cannot be evaluated by cuDF");
+        "cuDF cannot run plan node: CudfFilterProject (1): FilterProject projections cannot be evaluated by cuDF");
   }
   {
     auto cudfPlan = rewrite(
@@ -346,7 +346,7 @@ TEST_F(PhysicalPlanTest, sessionSettings) {
     validateCudfPlan(cudfPlan, *queryCtx_);
     VELOX_ASSERT_USER_THROW(
         validateCudfPlan(cudfPlan, *legacyCastCtx),
-        "cuDF cannot run plan node CudfFilterProject (1): FilterProject filter cannot be evaluated by cuDF");
+        "cuDF cannot run plan node: CudfFilterProject (1): FilterProject filter cannot be evaluated by cuDF");
   }
 
   // A join filter is checked too. cuDF does not run a cast from VARCHAR in a
@@ -377,7 +377,7 @@ TEST_F(PhysicalPlanTest, sessionSettings) {
     VELOX_ASSERT_USER_THROW(
         validateCudfPlan(
             std::make_shared<CudfToVeloxNode>("download", join), *queryCtx_),
-        "cuDF cannot run plan node CudfHashJoin (join): HashJoin join filter cannot be evaluated by cuDF");
+        "cuDF cannot run plan node: CudfHashJoin (join): HashJoin join filter cannot be evaluated by cuDF");
 
     // So is the condition of a nested loop join.
     auto nestedLoopJoin = std::make_shared<CudfNestedLoopJoinNode>(
@@ -394,7 +394,7 @@ TEST_F(PhysicalPlanTest, sessionSettings) {
         validateCudfPlan(
             std::make_shared<CudfToVeloxNode>("download", nestedLoopJoin),
             *queryCtx_),
-        "cuDF cannot run plan node CudfNestedLoopJoin (nested-loop-join): NestedLoopJoin filter cannot be evaluated by cuDF");
+        "cuDF cannot run plan node: CudfNestedLoopJoin (nested-loop-join): NestedLoopJoin filter cannot be evaluated by cuDF");
   }
 
   // cuDF has no variance aggregate.
@@ -418,7 +418,7 @@ TEST_F(PhysicalPlanTest, sessionSettings) {
         validateCudfPlan(
             std::make_shared<CudfToVeloxNode>("download", aggregation),
             *queryCtx_),
-        "cuDF cannot run plan node CudfAggregation (aggregation): Aggregation cannot be evaluated by cuDF");
+        "cuDF cannot run plan node: CudfAggregation (aggregation): Aggregation cannot be evaluated by cuDF");
   }
 }
 
@@ -435,13 +435,13 @@ TEST_F(PhysicalPlanTest, conversionTypes) {
               "download",
               std::make_shared<CudfFromVeloxNode>("upload", values)),
           *queryCtx_),
-      "Unsupported cuDF conversion type at upload");
+      "Unsupported cuDF conversion type: plan node upload");
 
   // The node of the application produces cuDF vectors, and the task needs
   // Velox vectors.
   VELOX_ASSERT_USER_THROW(
       rewrite(app(values, Kind::kVelox, Kind::kCudf)),
-      "(app) across a cuDF boundary");
+      "across a cuDF boundary: AppForward (app)");
 }
 
 TEST_F(PhysicalPlanTest, driverAdapterEnabled) {
@@ -730,13 +730,13 @@ TEST_F(PhysicalPlanTest, constructorChecks) {
         sameType);
     VELOX_ASSERT_USER_THROW(
         detail::rebuildCustomCudfPlanNode(download, otherType),
-        "Rebuilding CudfToVelox (download) must keep the type of source 0: ROW<k:BIGINT>, new source has ROW<x:BIGINT>");
+        "Rebuilding a plan node must keep the type of each source: CudfToVelox (download), source 0 is ROW<k:BIGINT>, new source has ROW<x:BIGINT>");
     VELOX_ASSERT_USER_THROW(
         detail::rebuildCustomCudfPlanNode(download, {}),
-        "Rebuilding CudfToVelox (download) must keep its number of sources");
+        "Rebuilding a plan node must keep its number of sources: CudfToVelox (download)");
     VELOX_ASSERT_USER_THROW(
         detail::rebuildCustomCudfPlanNode(download, {nullptr}),
-        "Rebuilding CudfToVelox (download) must not use a null source");
+        "Rebuilding a plan node must not use a null source: CudfToVelox (download)");
 
     // So does withSources() of the nodes that do not derive from the unary
     // base class, for each of their sources.
@@ -830,7 +830,7 @@ TEST_F(PhysicalPlanTest, constructorChecks) {
         VELOX_ASSERT_USER_THROW(
             testCase.withSources(replaced),
             fmt::format(
-                "Rebuilding {} must keep the type of source {}: {}, new source has ROW<x:BIGINT>",
+                "Rebuilding a plan node must keep the type of each source: {}, source {} is {}, new source has ROW<x:BIGINT>",
                 testCase.label,
                 i,
                 sources[i]->outputType()->toString()));
@@ -838,12 +838,14 @@ TEST_F(PhysicalPlanTest, constructorChecks) {
         VELOX_ASSERT_USER_THROW(
             testCase.withSources(replaced),
             fmt::format(
-                "Rebuilding {} must not use a null source", testCase.label));
+                "Rebuilding a plan node must not use a null source: {}",
+                testCase.label));
       }
       VELOX_ASSERT_USER_THROW(
           testCase.withSources({}),
           fmt::format(
-              "Rebuilding {} must keep its number of sources", testCase.label));
+              "Rebuilding a plan node must keep its number of sources: {}",
+              testCase.label));
     }
   }
 
@@ -1397,7 +1399,7 @@ TEST_F(PhysicalPlanTest, constructorChecks) {
   VELOX_ASSERT_THROW(source->serialize(), "is not serializable");
   VELOX_ASSERT_THROW(
       orderBy({key}, {core::kAscNullsLast})->serialize(),
-      "CudfOrderBy plan node is not serializable");
+      "cuDF plan node is not serializable: CudfOrderBy");
 }
 
 TEST_F(PhysicalPlanTest, rowNumberNode) {
@@ -1599,7 +1601,7 @@ TEST_F(PhysicalPlanTest, rebuilderKeepsSources) {
       "app-test", std::make_shared<AppDescriptor>(true));
   VELOX_ASSERT_THROW(
       rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
-      "did not install the rewritten sources");
+      "must install the rewritten sources");
 }
 
 TEST_F(PhysicalPlanTest, rebuilderKeepsSchema) {
@@ -1617,7 +1619,7 @@ TEST_F(PhysicalPlanTest, rebuilderKeepsId) {
       "app-test", std::make_shared<AppDescriptor>(false, false, true));
   VELOX_ASSERT_USER_THROW(
       rewrite(app(values(), Kind::kCudf, Kind::kCudf)),
-      "Rebuilding AppForward must preserve its ID");
+      "Rebuilding a plan node must preserve its ID: AppForward");
 }
 
 TEST_F(PhysicalPlanTest, explicitContext) {
@@ -1737,7 +1739,7 @@ TEST_F(PhysicalPlanTest, noCpuFallback) {
   EXPECT_TRUE(rewrite(unsupported)->is<core::ExpandNode>());
   VELOX_ASSERT_USER_THROW(
       strictRewrite(unsupported),
-      "CPU fallback is disabled for unsupported plan node Expand (1)");
+      "CPU fallback is disabled for unsupported plan node: Expand (1)");
 
   // The query config is not consulted.
   queryCtx_ = core::QueryCtx::create(
@@ -1752,7 +1754,7 @@ TEST_F(PhysicalPlanTest, noCpuFallback) {
                     .build();
   VELOX_ASSERT_USER_THROW(
       strictRewrite(scaled),
-      "CPU fallback is disabled for unsupported plan node LocalPartition (1)");
+      "CPU fallback is disabled for unsupported plan node: LocalPartition (1)");
 
   // A leaf is checked too. Values is the one leaf that may stay on the CPU.
   {
@@ -1764,7 +1766,7 @@ TEST_F(PhysicalPlanTest, noCpuFallback) {
     EXPECT_EQ(rewrite(exchange), exchange);
     VELOX_ASSERT_USER_THROW(
         strictRewrite(exchange),
-        "CPU fallback is disabled for unsupported plan node Exchange (exchange): Exchange transport is not UCX: in-memory");
+        "CPU fallback is disabled for unsupported plan node: Exchange (exchange): Exchange transport is not UCX: in-memory");
   }
   {
     auto mergeExchange = std::make_shared<core::MergeExchangeNode>(
@@ -1778,7 +1780,7 @@ TEST_F(PhysicalPlanTest, noCpuFallback) {
     EXPECT_EQ(rewrite(mergeExchange), mergeExchange);
     VELOX_ASSERT_USER_THROW(
         strictRewrite(mergeExchange),
-        "CPU fallback is disabled for unsupported plan node MergeExchange (merge): Exchange transport is not UCX: in-memory");
+        "CPU fallback is disabled for unsupported plan node: MergeExchange (merge): Exchange transport is not UCX: in-memory");
   }
   {
     auto arrowStream = std::make_shared<core::ArrowStreamNode>(
@@ -1786,7 +1788,7 @@ TEST_F(PhysicalPlanTest, noCpuFallback) {
     EXPECT_EQ(rewrite(arrowStream), arrowStream);
     VELOX_ASSERT_USER_THROW(
         strictRewrite(arrowStream),
-        "CPU fallback is disabled for unsupported plan node ArrowStream (arrow): ArrowStream has no cuDF plan node");
+        "CPU fallback is disabled for unsupported plan node: ArrowStream (arrow): ArrowStream has no cuDF plan node");
   }
   {
     auto plan = values();
@@ -1797,7 +1799,7 @@ TEST_F(PhysicalPlanTest, noCpuFallback) {
     EXPECT_EQ(rewrite(scan), scan);
     VELOX_ASSERT_USER_THROW(
         strictRewrite(scan),
-        "CPU fallback is disabled for unsupported plan node TableScan (0): TableScan is not read on the GPU: Connector is not CudfHiveConnector or CudfIcebergConnector: test-hive");
+        "CPU fallback is disabled for unsupported plan node: TableScan (0): TableScan is not read on the GPU: Connector is not CudfHiveConnector or CudfIcebergConnector: test-hive");
   }
 }
 

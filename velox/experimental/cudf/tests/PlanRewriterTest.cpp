@@ -1224,7 +1224,7 @@ TEST_F(PlanRewriterTest, cpuNodesRebuilt) {
         gpuRegion().planNode());
     VELOX_ASSERT_THROW(
         rewriteToCudfPlan(custom, queryCtx_),
-        "No rebuilding support for RowNumber (custom_rn)");
+        "A plan node without rebuilding support must register a CudfPlanNodeDescriptor: RowNumber (custom_rn)");
   }
 }
 

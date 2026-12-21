@@ -730,7 +730,7 @@ class Rewriter {
     auto rebuilt = rebuildCoreNode(node, sources);
     VELOX_USER_CHECK_NOT_NULL(
         rebuilt,
-        "No rebuilding support for {} ({}); register a CudfPlanNodeDescriptor",
+        "A plan node without rebuilding support must register a CudfPlanNodeDescriptor: {} ({})",
         node->name(),
         node->id());
     VELOX_CHECK(rebuilt->sources() == sources);
@@ -761,7 +761,7 @@ class Rewriter {
     }
     VELOX_USER_CHECK(
         config_.allowCpuFallback,
-        "CPU fallback is disabled for unsupported plan node {} ({}): {}",
+        "CPU fallback is disabled for unsupported plan node: {} ({}): {}",
         node->name(),
         node->id(),
         reason);
@@ -783,7 +783,7 @@ class Rewriter {
       VectorRepresentation to) {
     VELOX_USER_CHECK(
         isTypeSupportedByCudf(node->outputType()),
-        "Cannot convert {} ({}) across a cuDF boundary: {}",
+        "Cannot convert the output of a plan node across a cuDF boundary: {} ({}) produces {}",
         node->name(),
         node->id(),
         node->outputType()->toString());

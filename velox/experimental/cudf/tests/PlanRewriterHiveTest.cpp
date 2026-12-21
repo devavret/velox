@@ -331,7 +331,7 @@ TEST_F(PlanRewriterHiveTest, unsupportedRemainingFilter) {
   // The fixture disables CPU fallback, and this scan needs it.
   VELOX_ASSERT_USER_THROW(
       rewriteToCudfPlan(plan, queryCtx_),
-      "CPU fallback is disabled for unsupported plan node TableScan (0): TableScan is not read on the GPU: Remaining filter is not supported by cuDF");
+      "CPU fallback is disabled for unsupported plan node: TableScan (0): TableScan is not read on the GPU: Remaining filter is not supported by cuDF");
   queryCtx_ = core::QueryCtx::create(
       executor_.get(),
       core::QueryConfig({{CudfConfig::kCudfAllowCpuFallback, "true"}}));

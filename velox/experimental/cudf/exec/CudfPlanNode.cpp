@@ -264,18 +264,18 @@ void checkReplacementSources(
   VELOX_USER_CHECK_EQ(
       sources.size(),
       node.sources().size(),
-      "Rebuilding {} ({}) must keep its number of sources",
+      "Rebuilding a plan node must keep its number of sources: {} ({})",
       node.name(),
       node.id());
   for (size_t i = 0; i < sources.size(); ++i) {
     VELOX_USER_CHECK_NOT_NULL(
         sources[i],
-        "Rebuilding {} ({}) must not use a null source",
+        "Rebuilding a plan node must not use a null source: {} ({})",
         node.name(),
         node.id());
     VELOX_USER_CHECK(
         *sources[i]->outputType() == *node.sources()[i]->outputType(),
-        "Rebuilding {} ({}) must keep the type of source {}: {}, new source has {}",
+        "Rebuilding a plan node must keep the type of each source: {} ({}), source {} is {}, new source has {}",
         node.name(),
         node.id(),
         i,
@@ -1426,21 +1426,21 @@ core::PlanNodePtr rebuildCustomCudfPlanNode(
   VELOX_USER_CHECK_EQ(
       rebuilt->id(),
       node->id(),
-      "Rebuilding {} must preserve its ID",
+      "Rebuilding a plan node must preserve its ID: {}",
       node->name());
   VELOX_USER_CHECK(
       typeid(*rebuilt) == typeid(*node),
-      "Rebuilding {} ({}) must preserve its dynamic type",
+      "Rebuilding a plan node must preserve its dynamic type: {} ({})",
       node->name(),
       node->id());
   VELOX_USER_CHECK(
       rebuilt->sources() == sources,
-      "Rebuilding {} ({}) did not install the rewritten sources",
+      "Rebuilding a plan node must install the rewritten sources: {} ({})",
       node->name(),
       node->id());
   VELOX_USER_CHECK(
       *rebuilt->outputType() == *node->outputType(),
-      "Rebuilding {} ({}) must preserve its output schema",
+      "Rebuilding a plan node must preserve its output schema: {} ({})",
       node->name(),
       node->id());
   return rebuilt;
@@ -1478,7 +1478,7 @@ void validateCudfPlan(
       const auto need = traits.inputs[i];
       VELOX_USER_CHECK(
           need == *output,
-          "Vector representation mismatch at source {} of {} ({}): node takes {} vectors, source produces {} vectors",
+          "Vector representation mismatch: source {} of {} ({}), node takes {} vectors, source produces {} vectors",
           i,
           node->name(),
           node->id(),
@@ -1489,14 +1489,14 @@ void validateCudfPlan(
         dynamic_cast<const CudfToVeloxNode*>(node.get())) {
       VELOX_USER_CHECK(
           isTypeSupportedByCudf(node->sources()[0]->outputType()),
-          "Unsupported cuDF conversion type at {}: {}",
+          "Unsupported cuDF conversion type: plan node {}, type {}",
           node->id(),
           node->sources()[0]->outputType()->toString());
     }
     if (auto reason =
             cudf_velox::detail::unsupportedReasonForSession(node, queryCtx)) {
       VELOX_USER_FAIL(
-          "cuDF cannot run plan node {} ({}): {}",
+          "cuDF cannot run plan node: {} ({}): {}",
           node->name(),
           node->id(),
           *reason);
