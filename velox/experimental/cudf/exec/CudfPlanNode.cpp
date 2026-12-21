@@ -256,35 +256,6 @@ void checkJoinOutputType(
   }
 }
 
-// Checks the sources that replace those of 'node': as many as it has, none
-// null, each with the type of the source it replaces. The node was built and
-// checked against those types, and replacing its sources repeats none of that.
-void checkReplacementSources(
-    const core::PlanNode& node,
-    const std::vector<core::PlanNodePtr>& sources) {
-  VELOX_USER_CHECK_EQ(
-      sources.size(),
-      node.sources().size(),
-      "Rebuilding a plan node must keep its number of sources: {} ({})",
-      node.name(),
-      node.id());
-  for (size_t i = 0; i < sources.size(); ++i) {
-    VELOX_USER_CHECK_NOT_NULL(
-        sources[i],
-        "Rebuilding a plan node must not use a null source: {} ({})",
-        node.name(),
-        node.id());
-    VELOX_USER_CHECK(
-        *sources[i]->outputType() == *node.sources()[i]->outputType(),
-        "Rebuilding a plan node must keep the type of each source: {} ({}), source {} is {}, new source has {}",
-        node.name(),
-        node.id(),
-        i,
-        node.sources()[i]->outputType()->toString(),
-        sources[i]->outputType()->toString());
-  }
-}
-
 // Writes the names of 'keys' separated by commas.
 void addKeys(
     std::stringstream& stream,
@@ -853,19 +824,19 @@ CudfGroupIdNode::CudfGroupIdNode(
 
 core::PlanNodePtr CudfFromVeloxNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  checkReplacementSources(*this, sources);
+  cudf_velox::detail::checkReplacementSources(*this, sources);
   return std::make_shared<CudfFromVeloxNode>(id(), std::move(sources[0]));
 }
 
 core::PlanNodePtr CudfToVeloxNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  checkReplacementSources(*this, sources);
+  cudf_velox::detail::checkReplacementSources(*this, sources);
   return std::make_shared<CudfToVeloxNode>(id(), std::move(sources[0]));
 }
 
 core::PlanNodePtr CudfHashJoinNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  checkReplacementSources(*this, sources);
+  cudf_velox::detail::checkReplacementSources(*this, sources);
   auto copy = std::make_shared<CudfHashJoinNode>(*this);
   copy->sources_ = std::move(sources);
   return copy;
@@ -873,7 +844,7 @@ core::PlanNodePtr CudfHashJoinNode::withSources(
 
 core::PlanNodePtr CudfNestedLoopJoinNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  checkReplacementSources(*this, sources);
+  cudf_velox::detail::checkReplacementSources(*this, sources);
   auto copy = std::make_shared<CudfNestedLoopJoinNode>(*this);
   copy->sources_ = std::move(sources);
   return copy;
@@ -915,7 +886,7 @@ CudfLocalMergeNode::CudfLocalMergeNode(
 
 core::PlanNodePtr CudfLocalMergeNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  checkReplacementSources(*this, sources);
+  cudf_velox::detail::checkReplacementSources(*this, sources);
   return std::make_shared<CudfLocalMergeNode>(
       id(), std::move(sources), outputType(), sortingKeys(), sortingOrders());
 }
@@ -1321,11 +1292,37 @@ std::shared_ptr<const CudfLocalPartitionNode> CudfLocalPartitionNode::create(
 
 core::PlanNodePtr CudfLocalPartitionNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
-  checkReplacementSources(*this, sources);
+  cudf_velox::detail::checkReplacementSources(*this, sources);
   return create(*this, std::move(sources));
 }
 
 namespace detail {
+
+void checkReplacementSources(
+    const core::PlanNode& node,
+    const std::vector<core::PlanNodePtr>& sources) {
+  VELOX_USER_CHECK_EQ(
+      sources.size(),
+      node.sources().size(),
+      "Rebuilding a plan node must keep its number of sources: {} ({})",
+      node.name(),
+      node.id());
+  for (size_t i = 0; i < sources.size(); ++i) {
+    VELOX_USER_CHECK_NOT_NULL(
+        sources[i],
+        "Rebuilding a plan node must not use a null source: {} ({})",
+        node.name(),
+        node.id());
+    VELOX_USER_CHECK(
+        *sources[i]->outputType() == *node.sources()[i]->outputType(),
+        "Rebuilding a plan node must keep the type of each source: {} ({}), source {} is {}, new source has {}",
+        node.name(),
+        node.id(),
+        i,
+        node.sources()[i]->outputType()->toString(),
+        sources[i]->outputType()->toString());
+  }
+}
 
 std::optional<std::string> unsupportedReasonForSession(
     const core::PlanNodePtr& node,

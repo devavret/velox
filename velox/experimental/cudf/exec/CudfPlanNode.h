@@ -161,6 +161,13 @@ std::optional<CudfPlanNodeTraits> customCudfPlanNodeTraits(
 /// output with 'transport' takes. 'transport' is a core::TransportKind value.
 VectorRepresentation transportRepresentation(std::string_view transport);
 
+/// Checks the sources that replace those of 'node': as many as it has, none
+/// null, each with the type of the source it replaces. The node was built and
+/// checked against those types, and replacing its sources repeats none of that.
+void checkReplacementSources(
+    const core::PlanNode& node,
+    const std::vector<core::PlanNodePtr>& sources);
+
 /// Returns 'node' over 'sources', or 'node' itself when the sources are
 /// unchanged. Throws if a source does not have the type of the source it
 /// replaces, if nothing can rebuild the node, or if the result does not keep

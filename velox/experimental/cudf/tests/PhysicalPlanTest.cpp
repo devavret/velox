@@ -788,8 +788,6 @@ TEST_F(PhysicalPlanTest, replacementSources) {
           PlanBuilder()
               .values({makeRowVector({"k"}, {makeFlatVector<int64_t>({1})})})
               .planNode())};
-  EXPECT_EQ(sort->withSources(sameType)->sources(), sameType);
-  EXPECT_EQ(limited->withSources(sameType)->sources(), sameType);
 
   const std::vector<core::PlanNodePtr> otherType{
       std::make_shared<CudfFromVeloxNode>(
@@ -797,15 +795,8 @@ TEST_F(PhysicalPlanTest, replacementSources) {
           PlanBuilder()
               .values({makeRowVector({"x"}, {makeFlatVector<int64_t>({1})})})
               .planNode())};
-  VELOX_ASSERT_USER_THROW(
-      sort->withSources(otherType),
-      "CudfOrderBy must keep the type of its source: ROW<k:BIGINT>, new source has ROW<x:BIGINT>");
-  VELOX_ASSERT_USER_THROW(
-      limited->withSources(otherType),
-      "CudfTopN must keep the type of its source: ROW<k:BIGINT>, new source has ROW<x:BIGINT>");
 
-  // Rebuilding checks the same for every kind of node, here one that has
-  // its own withSources().
+  // Rebuilding checks the sources for every kind of node.
   const core::PlanNodePtr download =
       std::make_shared<CudfToVeloxNode>("download", source);
   EXPECT_EQ(
@@ -821,8 +812,7 @@ TEST_F(PhysicalPlanTest, replacementSources) {
       detail::rebuildCustomCudfPlanNode(download, {nullptr}),
       "Rebuilding a plan node must not use a null source: CudfToVelox (download)");
 
-  // So does withSources() of the nodes that do not derive from the unary
-  // base class, for each of their sources.
+  // So does withSources() of each kind of node, for each of its sources.
   const auto hostSource = [&](const std::string& name) {
     return PlanBuilder()
         .values({makeRowVector({name}, {makeFlatVector<int64_t>({1})})})
@@ -867,6 +857,14 @@ TEST_F(PhysicalPlanTest, replacementSources) {
         withSources;
   };
   const std::vector<Case> cases{
+      {"CudfOrderBy (sort)",
+       {sameType[0]},
+       otherType[0],
+       [&](auto sources) { return sort->withSources(std::move(sources)); }},
+      {"CudfTopN (topn)",
+       {sameType[0]},
+       otherType[0],
+       [&](auto sources) { return limited->withSources(std::move(sources)); }},
       {"CudfFromVelox (upload)",
        {hostSource("k")},
        hostSource("x"),
