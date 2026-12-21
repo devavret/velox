@@ -287,6 +287,47 @@ TEST_F(CudfMarkDistinctTest, emptyBatch) {
   EXPECT_TRUE(markers->valueAt(3)); // 3: first
 }
 
+// The cuDF operator computes one marker and does not read masks, so a
+// MarkDistinct with masks stays on the CPU.
+TEST_F(CudfMarkDistinctTest, masksStayOnCpu) {
+  auto input = makeRowVector(
+      {"c0", "mask"},
+      {
+          makeFlatVector<int32_t>({1, 1, 2, 2}),
+          makeFlatVector<bool>({false, true, true, false}),
+      });
+  // m0 marks the first row of each key. m1 marks the first row of each key
+  // among the rows whose mask is true.
+  auto expected = makeRowVector({
+      input->childAt(0),
+      input->childAt(1),
+      makeFlatVector<bool>({true, false, true, false}),
+      makeFlatVector<bool>({false, true, true, false}),
+  });
+
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  config.allowCpuFallback = true;
+  SCOPE_EXIT {
+    config.allowCpuFallback = false;
+  };
+
+  core::PlanNodeId markDistinctId;
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .markDistinct({"m0", "m1"}, {"c0"}, {"mask"})
+                  .capturePlanNodeId(markDistinctId)
+                  .planNode();
+
+  auto task = AssertQueryBuilder(plan).assertResults(expected);
+  for (const auto& pipeline : task->taskStats().pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      if (op.planNodeId == markDistinctId) {
+        EXPECT_EQ(op.operatorType, "MarkDistinct");
+      }
+    }
+  }
+}
+
 // Send two overlapping batches, [0, 1] and [1, 2], through the same
 // MarkDistinct operator on different CUDA streams. The second batch must mark 1
 // as a duplicate and 2 as new, so filtering by the marker and counting returns

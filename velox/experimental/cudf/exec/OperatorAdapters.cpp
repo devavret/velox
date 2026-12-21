@@ -1216,8 +1216,22 @@ class MarkDistinctAdapter : public OperatorAdapter {
       const exec::Operator* /*op*/,
       const core::PlanNodePtr& planNode,
       exec::DriverCtx* /*ctx*/) const override {
-    return std::dynamic_pointer_cast<const core::MarkDistinctNode>(planNode) !=
-        nullptr;
+    auto node =
+        std::dynamic_pointer_cast<const core::MarkDistinctNode>(planNode);
+    if (!node) {
+      LOG_FALLBACK(
+          "MarkDistinct planNode is not MarkDistinctNode, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    // CudfMarkDistinct computes one marker and does not read masks.
+    if (!node->masks().empty()) {
+      LOG_FALLBACK(
+          "MarkDistinct masks are not supported by cuDF, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    return true;
   }
 
   std::vector<core::TypedExprPtr> comparisonKeys(
