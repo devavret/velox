@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfBuiltInPlanNodes.h"
+#include "velox/experimental/cudf/exec/CudfPlanNode.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
 #include "velox/experimental/cudf/tests/utils/CudfPlanBuilder.h"
 
@@ -24,6 +25,8 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+
+#include <folly/ScopeGuard.h>
 
 #include <unordered_set>
 
@@ -195,6 +198,99 @@ TEST_F(PlanRewriterHiveTest, indexLookupLegacyCast) {
   ASSERT_NE(join, nullptr);
   EXPECT_EQ(join->lookupSource(), lookupScan);
   EXPECT_TRUE(join->sources()[0]->is<CudfToVeloxNode>());
+}
+
+// An application subclass of the join with its own descriptor keeps its
+// lookup scan too: the rewriter converts only the probe side.
+TEST_F(PlanRewriterHiveTest, indexLookupDescriptor) {
+  class CustomIndexLookupJoinNode final : public core::IndexLookupJoinNode {
+   public:
+    using core::IndexLookupJoinNode::IndexLookupJoinNode;
+  };
+  class Descriptor final : public CudfPlanNodeDescriptor {
+   public:
+    bool canHandle(const core::PlanNode& node) const override {
+      return dynamic_cast<const CustomIndexLookupJoinNode*>(&node) != nullptr;
+    }
+
+    CudfPlanNodeTraits traits(const core::PlanNode&, const core::QueryCtx&)
+        const override {
+      return {
+          {VectorRepresentation::kVelox, VectorRepresentation::kVelox},
+          VectorRepresentation::kVelox};
+    }
+
+    core::PlanNodePtr withSources(
+        const core::PlanNodePtr& node,
+        std::vector<core::PlanNodePtr> sources) const override {
+      const auto* join = node->as<CustomIndexLookupJoinNode>();
+      return std::make_shared<CustomIndexLookupJoinNode>(
+          join->id(),
+          join->joinType(),
+          join->leftKeys(),
+          join->rightKeys(),
+          join->joinConditions(),
+          join->filter(),
+          join->hasMarker(),
+          sources[0],
+          std::dynamic_pointer_cast<const core::TableScanNode>(sources[1]),
+          join->outputType());
+    }
+  };
+  registerCudfPlanNodeDescriptor(
+      "index-lookup-test", std::make_shared<Descriptor>());
+  SCOPE_EXIT {
+    unregisterCudfPlanNodeDescriptor("index-lookup-test");
+  };
+
+  auto lookupType = ROW({{"u0", BIGINT()}, {"u1", VARCHAR()}});
+  auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+  auto lookupScan = std::dynamic_pointer_cast<const core::TableScanNode>(
+      PlanBuilder(ids, pool_.get())
+          .startTableScan()
+          .connectorId(cudf_velox::exec::test::kCudfHiveConnectorId)
+          .outputType(lookupType)
+          .dataColumns(lookupType)
+          .indexColumns({"u0"})
+          .assignments(
+              ::facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(lookupType))
+          .remainingFilter("u0 = 1 or u1 = cast(10000000.0 as varchar)")
+          .endTableScan()
+          .planNode());
+  ASSERT_NE(lookupScan, nullptr);
+  auto plan =
+      PlanBuilder(ids, pool_.get())
+          .values(makeVectors(ROW({"c0", "c1"}, BIGINT()), 1, 10))
+          .project({"c0 + 1 AS k", "c1"})
+          .indexLookupJoin(
+              {"k"}, {"u0"}, lookupScan, {}, "", false, {"k", "c1", "u1"})
+          .planNode();
+  const auto* coreJoin = plan->as<core::IndexLookupJoinNode>();
+  auto custom = std::make_shared<CustomIndexLookupJoinNode>(
+      coreJoin->id(),
+      coreJoin->joinType(),
+      coreJoin->leftKeys(),
+      coreJoin->rightKeys(),
+      coreJoin->joinConditions(),
+      coreJoin->filter(),
+      coreJoin->hasMarker(),
+      coreJoin->sources()[0],
+      lookupScan,
+      coreJoin->outputType());
+
+  auto cudfPlan = rewriteToCudfPlan(
+      custom,
+      core::QueryCtx::create(
+          nullptr,
+          core::QueryConfig(
+              {{CudfConfig::kCudfAllowCpuFallback, "true"},
+               {core::QueryConfig::kLegacyCast, "true"}})));
+  const auto* join = cudfPlan->as<CustomIndexLookupJoinNode>();
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->lookupSource(), lookupScan);
+  ASSERT_TRUE(join->sources()[0]->is<CudfToVeloxNode>());
+  EXPECT_TRUE(join->sources()[0]->sources()[0]->is<CudfFilterProjectNode>());
 }
 
 // The cuDF data source cannot fold a remaining filter with a cast that

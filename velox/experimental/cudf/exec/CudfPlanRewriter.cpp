@@ -536,8 +536,12 @@ class Rewriter {
     if (auto traits = detail::customCudfPlanNodeTraits(node, *queryCtx_)) {
       std::vector<core::PlanNodePtr> sources;
       for (size_t i = 0; i < traits->inputs.size(); ++i) {
+        // The join reads only the table handle of its lookup scan, so that
+        // scan is not placed and takes no boundary.
         sources.push_back(
-            rewriteNode(node->sources()[i], traits->inputs[i]).node);
+            isIndexLookupSource(*node, i)
+                ? node->sources()[i]
+                : rewriteNode(node->sources()[i], traits->inputs[i]).node);
       }
       return {
           detail::rebuildCustomCudfPlanNode(node, std::move(sources)),
