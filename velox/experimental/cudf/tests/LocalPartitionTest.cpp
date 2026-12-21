@@ -298,6 +298,41 @@ TEST_F(LocalPartitionTest, unsupportedPartitionSpecIntoTopN) {
   queryBuilder.assertResults("SELECT c0 FROM tmp ORDER BY c0 DESC LIMIT 10");
 }
 
+// CudfLocalPartition does not scale writers, so a LocalPartition that does
+// stays on the CPU.
+TEST_F(LocalPartitionTest, scaleWriterStaysOnCpu) {
+  cudf_velox::CudfConfig::getInstance().allowCpuFallback = true;
+  SCOPE_EXIT {
+    cudf_velox::CudfConfig::getInstance().allowCpuFallback = false;
+  };
+
+  std::vector<RowVectorPtr> vectors = {
+      makeRowVector({makeFlatSequence<int32_t>(0, 100)}),
+      makeRowVector({makeFlatSequence<int32_t>(53, 100)}),
+  };
+
+  core::PlanNodeId partitionId;
+  auto op = PlanBuilder()
+                .values(vectors)
+                .scaleWriterlocalPartitionRoundRobin()
+                .capturePlanNodeId(partitionId)
+                .planNode();
+
+  auto task = AssertQueryBuilder(op).maxDrivers(2).assertResults(vectors);
+
+  bool foundPartition = false;
+  for (const auto& pipeline : task->taskStats().pipelineStats) {
+    for (const auto& stats : pipeline.operatorStats) {
+      if (stats.planNodeId == partitionId &&
+          stats.operatorType.find("LocalPartition") != std::string::npos) {
+        foundPartition = true;
+        EXPECT_EQ(stats.operatorType, "LocalPartition");
+      }
+    }
+  }
+  EXPECT_TRUE(foundPartition);
+}
+
 TEST_F(LocalPartitionTest, unionAllLocalExchange) {
   auto data1 = makeNamedRowVector("d0", makeFlatVector<StringView>({"x"}));
   auto data2 = makeNamedRowVector("e0", makeFlatVector<StringView>({"y"}));
