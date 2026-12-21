@@ -339,8 +339,7 @@ struct GroupIdDefinition {
         node->groupingSets(),
         node->groupingKeyInfos(),
         node->aggregationInputs(),
-        node->groupIdName(),
-        node->numGroupingKeys());
+        node->groupIdName());
   }
 };
 

@@ -978,15 +978,15 @@ class CudfGroupIdNode : public CudfUnaryPlanNode {
  public:
   /// The output has the output columns of 'groupingKeyInfos', then
   /// 'aggregationInputs', then the BIGINT group ID column, named
-  /// 'groupIdName'.
+  /// 'groupIdName'. Takes two or more grouping sets, as core::GroupIdNode
+  /// does.
   CudfGroupIdNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
       std::vector<std::vector<std::string>> groupingSets,
       std::vector<core::GroupIdNode::GroupingKeyInfo> groupingKeyInfos,
       std::vector<core::FieldAccessTypedExprPtr> aggregationInputs,
-      const std::string& groupIdName,
-      int32_t numGroupingKeys);
+      const std::string& groupIdName);
 
   core::PlanNodePtr withSources(
       std::vector<core::PlanNodePtr> sources) const override {
@@ -1017,7 +1017,7 @@ class CudfGroupIdNode : public CudfUnaryPlanNode {
 
   /// The number of leading output columns that are grouping keys.
   int32_t numGroupingKeys() const {
-    return numGroupingKeys_;
+    return groupingKeyInfos_.size();
   }
 
  private:
@@ -1029,8 +1029,6 @@ class CudfGroupIdNode : public CudfUnaryPlanNode {
   const std::vector<core::GroupIdNode::GroupingKeyInfo> groupingKeyInfos_;
   // Carried unchanged into every copy.
   const std::vector<core::FieldAccessTypedExprPtr> aggregationInputs_;
-  // Leading output columns that are grouping keys.
-  const int32_t numGroupingKeys_;
 };
 
 /// Evaluates window functions with cuDF. 'inputsSorted' says that the input

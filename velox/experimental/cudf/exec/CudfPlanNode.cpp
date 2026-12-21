@@ -821,17 +821,19 @@ CudfGroupIdNode::CudfGroupIdNode(
     std::vector<std::vector<std::string>> groupingSets,
     std::vector<core::GroupIdNode::GroupingKeyInfo> groupingKeyInfos,
     std::vector<core::FieldAccessTypedExprPtr> aggregationInputs,
-    const std::string& groupIdName,
-    int32_t numGroupingKeys)
+    const std::string& groupIdName)
     : CudfUnaryPlanNode(
           id,
           source,
           groupIdOutputType(groupingKeyInfos, aggregationInputs, groupIdName)),
       groupingSets_(std::move(groupingSets)),
       groupingKeyInfos_(std::move(groupingKeyInfos)),
-      aggregationInputs_(std::move(aggregationInputs)),
-      numGroupingKeys_(numGroupingKeys) {
+      aggregationInputs_(std::move(aggregationInputs)) {
   VELOX_USER_CHECK_NOT_NULL(sources_[0], "CudfGroupId must have a source");
+  VELOX_USER_CHECK_GE(
+      groupingSets_.size(),
+      2,
+      "CudfGroupId must have two or more grouping sets");
 }
 
 core::PlanNodePtr CudfFromVeloxNode::withSources(

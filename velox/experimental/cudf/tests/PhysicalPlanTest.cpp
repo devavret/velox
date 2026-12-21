@@ -1426,18 +1426,30 @@ TEST_F(PhysicalPlanTest, outputTypes) {
           "mark-distinct", nullptr, "m", Keys{key}),
       "CudfMarkDistinct must have a source");
 
-  auto groupId = [&](core::PlanNodePtr groupIdSource) {
+  using GroupingSets = std::vector<std::vector<std::string>>;
+  auto groupId = [&](core::PlanNodePtr groupIdSource,
+                     GroupingSets groupingSets) {
     return std::make_shared<CudfGroupIdNode>(
         "group-id",
         std::move(groupIdSource),
-        std::vector<std::vector<std::string>>{{"g"}},
+        std::move(groupingSets),
         std::vector<core::GroupIdNode::GroupingKeyInfo>{{"g", key}},
         Keys{key},
-        "gid",
-        /*numGroupingKeys=*/1);
+        "gid");
   };
-  EXPECT_EQ(*groupId(source)->outputType(), *ROW({"g", "k", "gid"}, BIGINT()));
-  VELOX_ASSERT_USER_THROW(groupId(nullptr), "CudfGroupId must have a source");
+  const GroupingSets twoSets{{"g"}, {}};
+  EXPECT_EQ(
+      *groupId(source, twoSets)->outputType(),
+      *ROW({"g", "k", "gid"}, BIGINT()));
+  EXPECT_EQ(groupId(source, twoSets)->numGroupingKeys(), 1);
+  VELOX_ASSERT_USER_THROW(
+      groupId(nullptr, twoSets), "CudfGroupId must have a source");
+  // The same rule as core::GroupIdNode has.
+  VELOX_ASSERT_USER_THROW(
+      groupId(source, {{"g"}}),
+      "CudfGroupId must have two or more grouping sets");
+  VELOX_ASSERT_USER_THROW(
+      groupId(source, {}), "CudfGroupId must have two or more grouping sets");
 
   core::AggregationNode::Aggregate sum;
   sum.call = std::make_shared<core::CallTypedExpr>(
