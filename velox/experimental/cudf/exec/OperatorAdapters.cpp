@@ -548,6 +548,14 @@ class CudfHashJoinBaseAdapter : public OperatorAdapter {
       return false;
     }
 
+    // The cuDF join treats NULL join keys as unequal.
+    if (joinPlanNode->isNullAsValue()) {
+      LOG_FALLBACK(
+          "HashJoin nullAsValue is not supported by cuDF, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+
     // Disabling null-aware anti join with filter until we implement it right
     if (joinPlanNode->joinType() == core::JoinType::kAnti &&
         joinPlanNode->isNullAware() && joinPlanNode->filter()) {
