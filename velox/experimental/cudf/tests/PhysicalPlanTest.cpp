@@ -23,6 +23,7 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/FixedPointPlanNodes.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -462,6 +463,25 @@ TEST_F(PhysicalPlanTest, conversionTypes) {
   VELOX_ASSERT_USER_THROW(
       rewrite(app(values, Kind::kVelox, Kind::kCudf)),
       "across a cuDF boundary: AppForward (app)");
+}
+
+TEST_F(PhysicalPlanTest, conversionStats) {
+  // The driver adapter names its implicit conversions after the node they
+  // serve, with these suffixes, and reports their statistics under that
+  // node. A conversion node of a plan keeps its own ID.
+  auto upload =
+      std::make_shared<CudfFromVeloxNode>("scan-from-velox", values());
+  auto download = std::make_shared<CudfToVeloxNode>("scan-to-velox", upload);
+  std::shared_ptr<exec::Task> task;
+  AssertQueryBuilder(download).queryCtx(queryCtx_).copyResults(pool(), task);
+
+  const auto stats = exec::toPlanStats(task->taskStats());
+  EXPECT_EQ(stats.count("scan"), 0);
+  ASSERT_EQ(stats.count("scan-from-velox"), 1);
+  EXPECT_EQ(
+      stats.at("scan-from-velox").operatorStats.count("CudfFromVelox"), 1);
+  ASSERT_EQ(stats.count("scan-to-velox"), 1);
+  EXPECT_EQ(stats.at("scan-to-velox").operatorStats.count("CudfToVelox"), 1);
 }
 
 TEST_F(PhysicalPlanTest, driverAdapterEnabled) {

@@ -153,13 +153,15 @@ class AppendingAdapter : public cudf_velox::OperatorAdapter {
             operatorId,
             planNode->outputType(),
             ctx,
-            planNode->id() + "-from-velox"));
+            planNode->id() + "-from-velox",
+            planNode->id()));
     appended.push_back(
         std::make_unique<cudf_velox::CudfToVelox>(
             operatorId,
             planNode->outputType(),
             ctx,
-            planNode->id() + "-to-velox"));
+            planNode->id() + "-to-velox",
+            planNode->id()));
     return appended;
   }
 };

@@ -69,13 +69,33 @@ cudf::size_type preferredGpuBatchSizeRows(
       "velox.cudf.gpu_batch_size_rows must be <= max(vector_size_t)");
   return batchSize;
 }
+
+// Makes the operator that owns 'operatorStats' and runs as 'planNodeId'
+// report its statistics under 'statsPlanNodeId'.
+void reportStatsUnder(
+    folly::Synchronized<exec::OperatorStats>& operatorStats,
+    const std::string& planNodeId,
+    std::string statsPlanNodeId) {
+  if (statsPlanNodeId == planNodeId) {
+    return;
+  }
+  operatorStats.withWLock([&](auto& stats) {
+    stats.setStatSplitter([statsPlanNodeId = std::move(statsPlanNodeId)](
+                              const auto& combinedStats) {
+      auto result = combinedStats;
+      result.planNodeId = statsPlanNodeId;
+      return std::vector<exec::OperatorStats>{std::move(result)};
+    });
+  });
+}
 } // namespace
 
 CudfFromVelox::CudfFromVelox(
     int32_t operatorId,
     RowTypePtr outputType,
     exec::DriverCtx* driverCtx,
-    std::string planNodeId)
+    std::string planNodeId,
+    std::string statsPlanNodeId)
     : CudfOperatorBase(
           operatorId,
           driverCtx,
@@ -88,15 +108,7 @@ CudfFromVelox::CudfFromVelox(
           std::nullopt),
       timestampTimeZone_(driverCtx->queryConfig().get<std::string>(
           facebook::velox::core::QueryConfig::kSessionTimezone)) {
-  auto parentId = planNodeId.substr(0, planNodeId.find("-from-velox"));
-  stats_.withWLock([&](auto& stats) {
-    stats.setStatSplitter(
-        [parentId = std::move(parentId)](const auto& combinedStats) {
-          auto result = combinedStats;
-          result.planNodeId = parentId;
-          return std::vector<exec::OperatorStats>{std::move(result)};
-        });
-  });
+  reportStatsUnder(stats_, planNodeId, std::move(statsPlanNodeId));
 }
 
 void CudfFromVelox::doAddInput(RowVectorPtr input) {
@@ -208,7 +220,8 @@ CudfToVelox::CudfToVelox(
     int32_t operatorId,
     RowTypePtr outputType,
     exec::DriverCtx* driverCtx,
-    std::string planNodeId)
+    std::string planNodeId,
+    std::string statsPlanNodeId)
     : CudfOperatorBase(
           operatorId,
           driverCtx,
@@ -219,15 +232,7 @@ CudfToVelox::CudfToVelox(
           NvtxMethodFlag::kAll,
           std::nullopt,
           std::nullopt) {
-  auto parentId = planNodeId.substr(0, planNodeId.find("-to-velox"));
-  stats_.withWLock([&](auto& stats) {
-    stats.setStatSplitter(
-        [parentId = std::move(parentId)](const auto& combinedStats) {
-          auto result = combinedStats;
-          result.planNodeId = parentId;
-          return std::vector<exec::OperatorStats>{std::move(result)};
-        });
-  });
+  reportStatsUnder(stats_, planNodeId, std::move(statsPlanNodeId));
 }
 
 bool CudfToVelox::isPassthroughMode() const {

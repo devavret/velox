@@ -229,7 +229,8 @@ bool CompileState::compile(bool allowCpuFallback) {
                 id,
                 prevPlanNode->outputType(),
                 ctx,
-                planNode->id() + "-from-velox"));
+                planNode->id() + "-from-velox",
+                planNode->id()));
       } else {
         skipGpuReplacement = true;
         inputTypesSkippedGpu = true;
@@ -298,7 +299,11 @@ bool CompileState::compile(bool allowCpuFallback) {
         (nextOperatorIsNotGpu or isLastOperatorOfTask) and planNode) {
       replaceOp.push_back(
           std::make_unique<CudfToVelox>(
-              id, planNode->outputType(), ctx, planNode->id() + "-to-velox"));
+              id,
+              planNode->outputType(),
+              ctx,
+              planNode->id() + "-to-velox",
+              planNode->id()));
     }
 
     if (debugEnabled) {

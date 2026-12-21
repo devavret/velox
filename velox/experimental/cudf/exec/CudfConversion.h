@@ -34,11 +34,15 @@ class CudfFromVelox : public CudfOperatorBase {
   static constexpr const char* kGpuBatchSizeRows =
       "velox.cudf.gpu_batch_size_rows";
 
+  /// Reports its statistics under 'statsPlanNodeId'. That is 'planNodeId'
+  /// for a conversion node of a plan, and the node a conversion serves for
+  /// one that the driver adapter adds.
   CudfFromVelox(
       int32_t operatorId,
       RowTypePtr outputType,
       exec::DriverCtx* driverCtx,
-      std::string planNodeId);
+      std::string planNodeId,
+      std::string statsPlanNodeId);
 
   bool needsInput() const override {
     return !finished_;
@@ -69,11 +73,15 @@ class CudfToVelox : public CudfOperatorBase {
   static constexpr const char* kPassthroughMode =
       "velox.cudf.to_velox.passthrough_mode";
 
+  /// Reports its statistics under 'statsPlanNodeId'. That is 'planNodeId'
+  /// for a conversion node of a plan, and the node a conversion serves for
+  /// one that the driver adapter adds.
   CudfToVelox(
       int32_t operatorId,
       RowTypePtr outputType,
       exec::DriverCtx* driverCtx,
-      std::string planNodeId);
+      std::string planNodeId,
+      std::string statsPlanNodeId);
 
   bool needsInput() const override {
     return !finished_;

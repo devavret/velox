@@ -487,7 +487,7 @@ struct FromVeloxDefinition {
       exec::DriverCtx* driverCtx,
       int32_t operatorId) {
     return std::make_unique<CudfFromVelox>(
-        operatorId, node->outputType(), driverCtx, node->id());
+        operatorId, node->outputType(), driverCtx, node->id(), node->id());
   }
 };
 
@@ -499,7 +499,7 @@ struct ToVeloxDefinition {
       exec::DriverCtx* driverCtx,
       int32_t operatorId) {
     return std::make_unique<CudfToVelox>(
-        operatorId, node->outputType(), driverCtx, node->id());
+        operatorId, node->outputType(), driverCtx, node->id(), node->id());
   }
 };
 
