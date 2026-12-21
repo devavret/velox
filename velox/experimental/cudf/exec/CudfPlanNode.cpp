@@ -432,6 +432,8 @@ CudfFilterProjectNode::CudfFilterProjectNode(
       lazyDereference_(lazyDereference) {
   VELOX_USER_CHECK_NOT_NULL(
       sources_[0], "CudfFilterProject must have a source");
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType_, "CudfFilterProject must have an output type");
   VELOX_USER_CHECK(
       filter_ != nullptr || projectNodeId_.has_value(),
       "CudfFilterProject must have a filter or a project node ID");
@@ -805,7 +807,20 @@ CudfMarkDistinctNode::CudfMarkDistinctNode(
               source,
               markerName,
               BOOLEAN())),
-      distinctKeys_(std::move(distinctKeys)) {}
+      distinctKeys_(std::move(distinctKeys)) {
+  // The same rule as core::MarkDistinctNode has.
+  VELOX_USER_CHECK(
+      !distinctKeys_.empty(), "CudfMarkDistinct must specify distinct keys");
+  const auto& inputType = sources_[0]->outputType();
+  for (const auto& key : distinctKeys_) {
+    VELOX_USER_CHECK_NOT_NULL(
+        key, "CudfMarkDistinct distinct keys must not be null");
+    VELOX_USER_CHECK(
+        inputType->containsChild(key->name()),
+        "CudfMarkDistinct distinct key not found in the source: {}",
+        key->name());
+  }
+}
 
 CudfEnforceSingleRowNode::CudfEnforceSingleRowNode(
     const core::PlanNodeId& id,
@@ -877,6 +892,12 @@ CudfLocalMergeNode::CudfLocalMergeNode(
           std::move(sources)) {
   VELOX_USER_CHECK(
       !this->sources().empty(), "CudfLocalMerge must have at least one source");
+  for (const auto& source : this->sources()) {
+    VELOX_USER_CHECK_NOT_NULL(
+        source, "CudfLocalMerge sources must not be null");
+  }
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType, "CudfLocalMerge must have an output type");
   VELOX_USER_CHECK(
       *outputType == *this->outputType(),
       "CudfLocalMerge output type must be the type of its sources: {} vs. {}",
@@ -886,6 +907,10 @@ CudfLocalMergeNode::CudfLocalMergeNode(
       this->sortingKeys().size(),
       this->sortingOrders().size(),
       "Number of sorting keys and sorting orders in CudfLocalMerge must be the same");
+  for (const auto& key : this->sortingKeys()) {
+    VELOX_USER_CHECK_NOT_NULL(
+        key, "CudfLocalMerge sorting keys must not be null");
+  }
 }
 
 core::PlanNodePtr CudfLocalMergeNode::withSources(
@@ -1240,6 +1265,13 @@ CudfWindowNode::CudfWindowNode(
       sortingOrders_(std::move(sortingOrders)),
       windowFunctions_(std::move(windowFunctions)),
       inputsSorted_(inputsSorted) {
+  for (const auto& key : partitionKeys_) {
+    VELOX_USER_CHECK_NOT_NULL(
+        key, "CudfWindow partition keys must not be null");
+  }
+  for (const auto& key : sortingKeys_) {
+    VELOX_USER_CHECK_NOT_NULL(key, "CudfWindow sorting keys must not be null");
+  }
   const auto unsupported = unsupportedReason(
       inputType(),
       partitionKeys_,

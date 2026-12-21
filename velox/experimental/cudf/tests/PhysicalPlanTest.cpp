@@ -711,6 +711,36 @@ TEST_F(PhysicalPlanTest, sortArguments) {
       source->outputType());
 }
 
+TEST_F(PhysicalPlanTest, localMergeArguments) {
+  const auto source = upload();
+  const auto key = bigintField("k");
+  const auto type = input_->rowType();
+  auto localMerge = [&](std::vector<core::PlanNodePtr> sources,
+                        RowTypePtr outputType,
+                        Keys keys) {
+    Orders orders(keys.size(), core::kAscNullsLast);
+    return std::make_shared<CudfLocalMergeNode>(
+        "merge",
+        std::move(sources),
+        std::move(outputType),
+        std::move(keys),
+        std::move(orders));
+  };
+  VELOX_ASSERT_USER_THROW(
+      localMerge({}, type, {key}),
+      "CudfLocalMerge must have at least one source");
+  VELOX_ASSERT_USER_THROW(
+      localMerge({nullptr}, type, {key}),
+      "CudfLocalMerge sources must not be null");
+  VELOX_ASSERT_USER_THROW(
+      localMerge({source}, nullptr, {key}),
+      "CudfLocalMerge must have an output type");
+  VELOX_ASSERT_USER_THROW(
+      localMerge({source}, type, {nullptr}),
+      "CudfLocalMerge sorting keys must not be null");
+  EXPECT_NE(localMerge({source}, type, {key}), nullptr);
+}
+
 TEST_F(PhysicalPlanTest, replacementSources) {
   const auto source = upload();
   const auto key = bigintField("k");
@@ -969,6 +999,9 @@ TEST_F(PhysicalPlanTest, filterProjectArguments) {
   VELOX_ASSERT_USER_THROW(
       filterProject(oneColumn, "filter", {}, filter, {}, true),
       "CudfFilterProject lazy dereference must be a projection");
+  VELOX_ASSERT_USER_THROW(
+      filterProject(nullptr, {}, "project", noFilter, {key}),
+      "CudfFilterProject must have an output type");
   EXPECT_NE(filterProject(oneColumn, "filter", {}, filter, {}), nullptr);
   EXPECT_NE(
       filterProject(twoColumns, {}, "project", noFilter, {key, key}), nullptr);
@@ -1386,6 +1419,23 @@ TEST_F(PhysicalPlanTest, windowArguments) {
       *window(windowCall("row_number"), {core::kAscNullsLast}, {"w"})
            ->outputType(),
       *ROW({"k", "w"}, BIGINT()));
+
+  auto windowOn = [&](Keys partitionKeys, Keys sortingKeys) {
+    Orders orders(sortingKeys.size(), core::kAscNullsLast);
+    return std::make_shared<CudfWindowNode>(
+        "window",
+        source,
+        std::move(partitionKeys),
+        std::move(sortingKeys),
+        std::move(orders),
+        std::vector<std::string>{},
+        std::vector<core::WindowNode::Function>{},
+        /*inputsSorted=*/false);
+  };
+  VELOX_ASSERT_USER_THROW(
+      windowOn({nullptr}, {key}), "CudfWindow partition keys must not be null");
+  VELOX_ASSERT_USER_THROW(
+      windowOn({}, {nullptr}), "CudfWindow sorting keys must not be null");
 }
 
 TEST_F(PhysicalPlanTest, outputTypes) {
@@ -1403,6 +1453,12 @@ TEST_F(PhysicalPlanTest, outputTypes) {
   VELOX_ASSERT_USER_THROW(
       std::make_shared<CudfBatchConcatNode>("concat", nullptr),
       "CudfBatchConcat must have a source");
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<CudfFromVeloxNode>("upload", nullptr),
+      "CudfFromVelox must have a source");
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<CudfToVeloxNode>("download", nullptr),
+      "CudfToVelox must have a source");
 
   // The nodes that add columns take the names of those columns and derive
   // their output type, as their core counterparts do.
@@ -1425,6 +1481,20 @@ TEST_F(PhysicalPlanTest, outputTypes) {
       std::make_shared<CudfMarkDistinctNode>(
           "mark-distinct", nullptr, "m", Keys{key}),
       "CudfMarkDistinct must have a source");
+  // The same rule as core::MarkDistinctNode has, and keys the operator can
+  // find in its input.
+  auto markDistinct = [&](Keys distinctKeys) {
+    return std::make_shared<CudfMarkDistinctNode>(
+        "mark-distinct", source, "m", std::move(distinctKeys));
+  };
+  VELOX_ASSERT_USER_THROW(
+      markDistinct({}), "CudfMarkDistinct must specify distinct keys");
+  VELOX_ASSERT_USER_THROW(
+      markDistinct({nullptr}),
+      "CudfMarkDistinct distinct keys must not be null");
+  VELOX_ASSERT_USER_THROW(
+      markDistinct({bigintField("x")}),
+      "CudfMarkDistinct distinct key not found in the source: x");
 
   using GroupingSets = std::vector<std::vector<std::string>>;
   auto groupId = [&](core::PlanNodePtr groupIdSource,

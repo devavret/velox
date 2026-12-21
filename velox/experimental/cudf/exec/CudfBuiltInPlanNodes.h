@@ -916,7 +916,8 @@ class CudfAssignUniqueIdNode : public CudfUnaryPlanNode {
 class CudfMarkDistinctNode : public CudfUnaryPlanNode {
  public:
   /// The output has the columns of 'source' followed by the BOOLEAN marker
-  /// column, named 'markerName'.
+  /// column, named 'markerName'. 'distinctKeys' are one or more columns of
+  /// 'source'.
   CudfMarkDistinctNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
@@ -1122,7 +1123,9 @@ class CudfFromVeloxNode : public CudfPlanNode {
  public:
   /// The output has the type of 'source'.
   CudfFromVeloxNode(const core::PlanNodeId& id, core::PlanNodePtr source)
-      : CudfPlanNode(id), sources_{std::move(source)} {}
+      : CudfPlanNode(id), sources_{std::move(source)} {
+    VELOX_USER_CHECK_NOT_NULL(sources_[0], "CudfFromVelox must have a source");
+  }
 
   const std::vector<core::PlanNodePtr>& sources() const override {
     return sources_;
@@ -1156,7 +1159,9 @@ class CudfToVeloxNode : public CudfPlanNode {
  public:
   /// The output has the type of 'source'.
   CudfToVeloxNode(const core::PlanNodeId& id, core::PlanNodePtr source)
-      : CudfPlanNode(id), sources_{std::move(source)} {}
+      : CudfPlanNode(id), sources_{std::move(source)} {
+    VELOX_USER_CHECK_NOT_NULL(sources_[0], "CudfToVelox must have a source");
+  }
 
   const std::vector<core::PlanNodePtr>& sources() const override {
     return sources_;
