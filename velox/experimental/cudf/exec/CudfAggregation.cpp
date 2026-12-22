@@ -430,6 +430,18 @@ bool canAggregationBeEvaluatedByRegistry(
     return true;
   }
 
+  // Decimal avg_merge and sum_merge take VARBINARY, not the original DECIMAL.
+  // The factories would select the non-decimal aggregators. Keep these on
+  // CPU until the decimal codec preserves the overflow count.
+  if (isCompanionAggregateName(call.name()) &&
+      !exec::isRawInput(companionStep) && rawInputTypes.size() == 1 &&
+      rawInputTypes[0]->isVarbinary()) {
+    const auto& prefix = CudfConfig::getInstance().functionNamePrefix;
+    if (originalName == prefix + "avg" || originalName == prefix + "sum") {
+      return false;
+    }
+  }
+
   if (hasOnlyConstantArguments(call)) {
     return false;
   }
