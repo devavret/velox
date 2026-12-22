@@ -53,10 +53,9 @@ namespace {
 //   // need the session are CudfNode::unsupportedReasonForSession().
 //   static std::optional<std::string> unsupportedReason(const CoreNode& node);
 //
-//   // The cuDF plan node for 'node' over 'source'. Does not rewrite 'source'.
+//   // The cuDF plan node for 'node' over the sources of 'node' as they are.
 //   static std::shared_ptr<const CudfNode> lower(
-//       const std::shared_ptr<const CoreNode>& node,
-//       core::PlanNodePtr source);
+//       const std::shared_ptr<const CoreNode>& node);
 //
 //   // Optional. The operator that runs 'node'. Most operators are constructed
 //   // from (operatorId, driverCtx, node); definitions() names the operator
@@ -72,8 +71,6 @@ namespace {
 // A definition has one group, the other, or both. definitions() at the end of
 // this file lists every definition and says which groups it has, so a
 // definition that lacks a member it is listed with does not compile.
-//
-// A node with more than one source takes them as a vector in lower().
 
 // unsupportedReason() of a node whose cuDF plan node checks everything itself.
 template <typename TCoreNode>
@@ -90,11 +87,10 @@ struct AggregationDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->step(),
         node->groupingKeys(),
         node->aggregateNames(),
@@ -134,9 +130,8 @@ struct FilterDefinition {
   }
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
-    return detail::lowerFilterProject(node, nullptr, std::move(source));
+      const std::shared_ptr<const CoreNode>& node) {
+    return detail::lowerFilterProject(node, nullptr);
   }
 };
 
@@ -150,9 +145,8 @@ struct ProjectDefinition {
   }
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
-    return detail::lowerFilterProject(nullptr, node, std::move(source));
+      const std::shared_ptr<const CoreNode>& node) {
+    return detail::lowerFilterProject(nullptr, node);
   }
 };
 
@@ -163,11 +157,10 @@ struct OrderByDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->sortingKeys(),
         node->sortingOrders(),
         node->isPartial());
@@ -181,11 +174,10 @@ struct TopNDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->sortingKeys(),
         node->sortingOrders(),
         node->count(),
@@ -203,11 +195,10 @@ struct TopNRowNumberDefinition {
   }
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->rankFunction(),
         node->partitionKeys(),
         node->sortingKeys(),
@@ -226,11 +217,10 @@ struct RowNumberDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->partitionKeys(),
         node->generateRowNumber()
             ? std::make_optional(node->outputType()->names().back())
@@ -246,11 +236,10 @@ struct LimitDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->offset(),
         node->count(),
         node->isPartial());
@@ -264,11 +253,10 @@ struct AssignUniqueIdDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->outputType()->names().back(),
         node->taskUniqueId());
   }
@@ -299,13 +287,12 @@ struct MarkDistinctDefinition {
   }
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     VELOX_CHECK(
         node->masks().empty(), "MarkDistinct masks are not supported by cuDF");
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->outputType()->names().back(),
         node->distinctKeys());
   }
@@ -318,9 +305,8 @@ struct EnforceSingleRowDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
-    return std::make_shared<CudfNode>(node->id(), std::move(source));
+      const std::shared_ptr<const CoreNode>& node) {
+    return std::make_shared<CudfNode>(node->id(), node->sources()[0]);
   }
 };
 
@@ -331,11 +317,10 @@ struct GroupIdDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->groupingSets(),
         node->groupingKeyInfos(),
         node->aggregationInputs(),
@@ -364,11 +349,10 @@ struct WindowDefinition {
   }
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      core::PlanNodePtr source) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(source),
+        node->sources()[0],
         node->partitionKeys(),
         node->sortingKeys(),
         node->sortingOrders(),
@@ -396,16 +380,14 @@ struct HashJoinDefinition {
   }
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      std::vector<core::PlanNodePtr> sources) {
-    VELOX_CHECK_EQ(sources.size(), 2);
+      const std::shared_ptr<const CoreNode>& node) {
     VELOX_CHECK(
         !node->isNullAsValue(),
         "HashJoin nullAsValue is not supported by cuDF");
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(sources[0]),
-        std::move(sources[1]),
+        node->sources()[0],
+        node->sources()[1],
         node->outputType(),
         node->joinType(),
         node->isNullAware(),
@@ -427,13 +409,11 @@ struct NestedLoopJoinDefinition {
   }
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      std::vector<core::PlanNodePtr> sources) {
-    VELOX_CHECK_EQ(sources.size(), 2);
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(sources[0]),
-        std::move(sources[1]),
+        node->sources()[0],
+        node->sources()[1],
         node->outputType(),
         node->joinType(),
         node->joinCondition());
@@ -450,11 +430,10 @@ struct LocalMergeDefinition {
   static constexpr auto unsupportedReason = noRule<CoreNode>;
 
   static std::shared_ptr<const CudfNode> lower(
-      const std::shared_ptr<const CoreNode>& node,
-      std::vector<core::PlanNodePtr> sources) {
+      const std::shared_ptr<const CoreNode>& node) {
     return std::make_shared<CudfNode>(
         node->id(),
-        std::move(sources),
+        node->sources(),
         node->outputType(),
         node->sortingKeys(),
         node->sortingOrders());
@@ -469,10 +448,8 @@ struct LocalPartitionDefinition {
     return CudfLocalPartitionNode::unsupportedReason(node);
   }
 
-  static core::PlanNodePtr lower(
-      const std::shared_ptr<const CoreNode>& node,
-      std::vector<core::PlanNodePtr> sources) {
-    return CudfLocalPartitionNode::create(*node, std::move(sources));
+  static core::PlanNodePtr lower(const std::shared_ptr<const CoreNode>& node) {
+    return CudfLocalPartitionNode::create(*node, node->sources());
   }
 };
 
@@ -536,12 +513,12 @@ std::shared_ptr<const typename TDefinition::CoreNode> coreNode(
   return typed;
 }
 
-// The part of lowering() and unaryLowering() that does not depend on how
-// lower() takes the sources. The definition applies to its core plan node and
-// to 'TSubclasses' only. Any other subclass of the core plan node may add
-// behaviour that the cuDF plan node does not have, so it stays on the CPU.
+// Lists a definition that has CoreNode, unsupportedReason() and lower(). The
+// definition applies to its core plan node and to 'TSubclasses' only. Any
+// other subclass of the core plan node may add behaviour that the cuDF plan
+// node does not have, so it stays on the CPU.
 template <typename TDefinition, typename... TSubclasses>
-Entry coreNodeAndPlacement() {
+Entry lowering() {
   Entry entry;
   entry.isCoreNode = [](const core::PlanNodePtr& node) {
     return detail::isExactly<typename TDefinition::CoreNode>(*node) ||
@@ -551,34 +528,11 @@ Entry coreNodeAndPlacement() {
       [](const core::PlanNodePtr& node) -> std::optional<std::string> {
     return TDefinition::unsupportedReason(*coreNode<TDefinition>(node));
   };
+  entry.lowering.lower =
+      [](const core::PlanNodePtr& node) -> core::PlanNodePtr {
+    return TDefinition::lower(coreNode<TDefinition>(node));
+  };
   entry.lowering.concatFirstSource = false;
-  return entry;
-}
-
-// Lists a definition that has CoreNode, unsupportedReason() and lower(), where
-// lower() takes all the sources as a vector.
-template <typename TDefinition>
-Entry lowering() {
-  auto entry = coreNodeAndPlacement<TDefinition>();
-  entry.lowering.lower =
-      [](const core::PlanNodePtr& node,
-         std::vector<core::PlanNodePtr> sources) -> core::PlanNodePtr {
-    return TDefinition::lower(coreNode<TDefinition>(node), std::move(sources));
-  };
-  return entry;
-}
-
-// Same for a node with one source, where lower() takes that source.
-template <typename TDefinition, typename... TSubclasses>
-Entry unaryLowering() {
-  auto entry = coreNodeAndPlacement<TDefinition, TSubclasses...>();
-  entry.lowering.lower =
-      [](const core::PlanNodePtr& node,
-         std::vector<core::PlanNodePtr> sources) -> core::PlanNodePtr {
-    VELOX_CHECK_EQ(sources.size(), 1);
-    return TDefinition::lower(
-        coreNode<TDefinition>(node), std::move(sources[0]));
-  };
   return entry;
 }
 
@@ -621,7 +575,7 @@ Entry customOperatorFactory() {
 // and whose operator is 'TOperator'.
 template <typename TDefinition, typename TOperator>
 Entry unaryNode() {
-  auto entry = unaryLowering<TDefinition>();
+  auto entry = lowering<TDefinition>();
   entry.createOperator =
       operatorFactory<TDefinition, TOperator>().createOperator;
   return entry;
@@ -630,7 +584,7 @@ Entry unaryNode() {
 // Same for a definition that has its own createOperator().
 template <typename TDefinition>
 Entry customUnaryNode() {
-  auto entry = unaryLowering<TDefinition>();
+  auto entry = lowering<TDefinition>();
   entry.createOperator = customOperatorFactory<TDefinition>().createOperator;
   return entry;
 }
@@ -658,9 +612,9 @@ const std::vector<Entry>& definitions() {
       unaryNode<WindowDefinition, CudfWindow>(),
 
       // Two core plan nodes that share a cuDF plan node and its operator.
-      unaryLowering<FilterDefinition>(),
+      lowering<FilterDefinition>(),
       // lowerFilterProject() keeps what a LazyDereferenceNode adds.
-      unaryLowering<ProjectDefinition, core::LazyDereferenceNode>(),
+      lowering<ProjectDefinition, core::LazyDereferenceNode>(),
       operatorFactory<FilterProjectDefinition, CudfFilterProject>(),
 
       // Joins and local exchanges. Their definitions say where their operators
@@ -696,7 +650,7 @@ core::PlanNodePtr lowerInPlace(const core::PlanNodePtr& node) {
   VELOX_CHECK_NOT_NULL(node);
   const auto* lowering = findCudfPlanNodeLowering(node);
   VELOX_CHECK_NOT_NULL(lowering, "No cuDF plan node for {}", node->name());
-  return lowering->lower(node, node->sources());
+  return lowering->lower(node);
 }
 
 namespace {
@@ -724,7 +678,7 @@ LoweringResult tryLower(
   if (auto reason = lowering->unsupportedReason(node)) {
     return {std::move(reason), nullptr};
   }
-  return checkSession(lowering->lower(node, node->sources()), queryCtx);
+  return checkSession(lowering->lower(node), queryCtx);
 }
 
 LoweringResult tryLowerFilterProject(
@@ -742,17 +696,16 @@ LoweringResult tryLowerFilterProject(
           project ? project->projections() : kNoProjections)) {
     return {std::move(reason), nullptr};
   }
-  return checkSession(lowerFilterProject(filter, project, source), queryCtx);
+  return checkSession(lowerFilterProject(filter, project), queryCtx);
 }
 
 std::shared_ptr<const CudfFilterProjectNode> lowerFilterProject(
     const std::shared_ptr<const core::FilterNode>& filter,
-    const std::shared_ptr<const core::ProjectNode>& project,
-    core::PlanNodePtr source) {
+    const std::shared_ptr<const core::ProjectNode>& project) {
   VELOX_CHECK(filter || project);
   return std::make_shared<CudfFilterProjectNode>(
       project ? project->id() : filter->id(),
-      std::move(source),
+      filter ? filter->sources()[0] : project->sources()[0],
       project ? project->outputType() : filter->outputType(),
       filter ? std::make_optional(filter->id()) : std::nullopt,
       project ? std::make_optional(project->id()) : std::nullopt,

@@ -346,14 +346,11 @@ class FilterProjectAdapter : public OperatorAdapter {
     // LocalPlanner fuses a Filter and the Project above it into this one
     // operator, so the two become one cuDF plan node over the input of the
     // Filter.
-    const auto& source = filterPlanNode != nullptr
-        ? filterPlanNode->sources().at(0)
-        : projectPlanNode->sources().at(0);
     std::vector<std::unique_ptr<exec::Operator>> result;
     result.push_back(
         cudf_velox::detail::createCudfOperator(
             cudf_velox::detail::lowerFilterProject(
-                filterPlanNode, projectPlanNode, source),
+                filterPlanNode, projectPlanNode),
             ctx,
             operatorId));
     return result;

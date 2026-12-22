@@ -508,22 +508,30 @@ TEST_F(PlanRewriterTest, loweringSources) {
 
   for (const auto& node : nodes) {
     SCOPED_TRACE(node->toString());
-    const auto* lowering = detail::findCudfPlanNodeLowering(node);
-    ASSERT_NE(lowering, nullptr);
+    ASSERT_NE(detail::findCudfPlanNodeLowering(node), nullptr);
 
-    // Stand-ins for the rewritten sources.
+    // Lowering builds over the sources of the core plan node.
     const auto originalSources = node->sources();
+    const auto lowered = detail::tryLower(node, *queryCtx_);
+    ASSERT_FALSE(lowered.unsupportedReason.has_value())
+        << *lowered.unsupportedReason;
+    EXPECT_EQ(lowered.cudfNode->sources(), originalSources);
+
+    // The plan rewriter then gives the cuDF plan node the rewritten sources.
+    // These stand in for them.
     std::vector<core::PlanNodePtr> sources;
     for (const auto& source : originalSources) {
       sources.push_back(
           std::make_shared<CudfFromVeloxNode>(source->id() + "_gpu", source));
     }
-
-    const auto lowered = lowering->lower(node, sources);
-    EXPECT_TRUE(lowered->name().starts_with("Cudf")) << lowered->name();
-    EXPECT_EQ(lowered->id(), node->id());
-    EXPECT_EQ(*lowered->outputType(), *node->outputType());
-    EXPECT_EQ(lowered->sources(), sources);
+    const auto rebuilt =
+        detail::rebuildCustomCudfPlanNode(lowered.cudfNode, sources);
+    EXPECT_EQ(rebuilt->name(), lowered.cudfNode->name());
+    EXPECT_TRUE(rebuilt->name().starts_with("Cudf")) << rebuilt->name();
+    EXPECT_EQ(rebuilt->id(), node->id());
+    EXPECT_EQ(*rebuilt->outputType(), *node->outputType());
+    EXPECT_EQ(rebuilt->sources(), sources);
+    EXPECT_EQ(lowered.cudfNode->sources(), originalSources);
     EXPECT_EQ(node->sources(), originalSources);
   }
 
@@ -547,10 +555,7 @@ TEST_F(PlanRewriterTest, loweringSources) {
       detail::findCudfPlanNodeLowering(maskedMarkDistinct);
   ASSERT_NE(markDistinctLowering, nullptr);
   VELOX_ASSERT_THROW(
-      markDistinctLowering->lower(
-          maskedMarkDistinct,
-          {std::make_shared<CudfFromVeloxNode>(
-              "masked_gpu", maskedMarkDistinct->sources()[0])}),
+      markDistinctLowering->lower(maskedMarkDistinct),
       "MarkDistinct masks are not supported by cuDF");
 
   // So does the lowering of a hash join with nullAsValue.
@@ -573,12 +578,7 @@ TEST_F(PlanRewriterTest, loweringSources) {
   const auto* joinLowering = detail::findCudfPlanNodeLowering(nullAsValueJoin);
   ASSERT_NE(joinLowering, nullptr);
   VELOX_ASSERT_THROW(
-      joinLowering->lower(
-          nullAsValueJoin,
-          {std::make_shared<CudfFromVeloxNode>(
-               "probe_gpu", nullAsValueJoin->sources()[0]),
-           std::make_shared<CudfFromVeloxNode>(
-               "build_gpu", nullAsValueJoin->sources()[1])}),
+      joinLowering->lower(nullAsValueJoin),
       "HashJoin nullAsValue is not supported by cuDF");
 }
 

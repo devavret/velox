@@ -69,11 +69,10 @@ struct CudfPlanNodeLowering {
       const core::PlanNodePtr& node);
 
   /// Returns the cuDF plan node that runs 'node', with the ID and output type
-  /// of 'node' and with 'sources' in place of its sources. Does not rewrite
-  /// 'sources' and does not call unsupportedReason().
-  core::PlanNodePtr (*lower)(
-      const core::PlanNodePtr& node,
-      std::vector<core::PlanNodePtr> sources);
+  /// of 'node' and over the sources of 'node' as they are. Does not call
+  /// unsupportedReason(). The plan rewriter gives the result the rewritten
+  /// sources with withSources().
+  core::PlanNodePtr (*lower)(const core::PlanNodePtr& node);
 
   /// True if the plan rewriter puts a CudfBatchConcatNode between the cuDF
   /// plan node and its first source.
@@ -138,15 +137,15 @@ LoweringResult tryLowerFilterProject(
     const std::shared_ptr<const core::ProjectNode>& project,
     const core::QueryCtx& queryCtx);
 
-/// Returns the CudfFilterProjectNode over 'source' that runs 'filter',
-/// 'project', or 'project' over 'filter'. One of the two may be null. The
-/// lowering of a Filter or of a Project covers one of them alone. A caller
-/// that finds a Project over a Filter passes both, after
+/// Returns the CudfFilterProjectNode that runs 'filter', 'project', or
+/// 'project' over 'filter'. One of the two may be null. The node reads from
+/// the source of 'filter' if there is one, otherwise from the source of
+/// 'project'. The lowering of a Filter or of a Project covers one of them
+/// alone. A caller that finds a Project over a Filter passes both, after
 /// tryLowerFilterProject() accepts the pair.
 std::shared_ptr<const CudfFilterProjectNode> lowerFilterProject(
     const std::shared_ptr<const core::FilterNode>& filter,
-    const std::shared_ptr<const core::ProjectNode>& project,
-    core::PlanNodePtr source);
+    const std::shared_ptr<const core::ProjectNode>& project);
 
 /// Returns the operator that runs the cuDF plan node 'node'. Returns nullptr
 /// for any other node, a subclass of a cuDF plan node included: its owner
