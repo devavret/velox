@@ -35,6 +35,14 @@ can give wrong results under another. The operators do not repeat this check,
 so an engine that builds its own plan has to call it. It does not validate the
 state layout of an aggregation.
 
+A plan that already contains cuDF plan nodes runs as built. The query setting
+`cudf.enabled` decides what the rewriter and the driver adapter move to the
+GPU. `validateCudfPlan` and the translation of cuDF plan nodes to operators do
+not read it, because the engine that built the plan has already decided where
+each node runs. Two parts of a plan still read it: the cuDF connector reads a
+table scan on the CPU, and the UCX exchange refuses to run, in a query that has
+`cudf.enabled=false`.
+
 The rewriter preserves supported GPU execution for aggregation, filter/project,
 hash and nested-loop joins, sorting, limits, top-N, row number, top-N row
 number, window, grouping sets, distinct markers, unique IDs, single-row
