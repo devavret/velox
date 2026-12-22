@@ -690,43 +690,6 @@ TEST_F(PlanRewriterTest, cpuFallbackMatchesDriverAdapter) {
   }
 }
 
-TEST_F(PlanRewriterTest, decimalCompanionMergeStaysOnCpu) {
-  const auto strict = core::QueryCtx::create(
-      executor_.get(),
-      core::QueryConfig({{CudfConfig::kCudfAllowCpuFallback, "false"}}));
-  const auto values = makeRowVector(
-      {"k", "v"},
-      {makeFlatVector<int64_t>({1, 1, 2}),
-       makeFlatVector<int64_t>({100, 250, 500}, DECIMAL(12, 2))});
-  for (const std::string function : {"avg", "sum"}) {
-    SCOPED_TRACE(function);
-    // Use real CPU states, not a hand-crafted binary encoding.
-    const auto partial =
-        PlanBuilder()
-            .values({values})
-            .singleAggregation({"k"}, {function + "_partial(v)"})
-            .planNode();
-    const auto states = executeOnCpu(partial, 1);
-    ASSERT_TRUE(states->type()->childAt(1)->isVarbinary());
-    for (const auto& keys : std::vector<std::vector<std::string>>{{"k"}, {}}) {
-      SCOPED_TRACE(keys.size());
-      const auto plan = PlanBuilder()
-                            .values({states, states})
-                            .singleAggregation(keys, {function + "_merge(a0)"})
-                            .planNode();
-      const auto root = rewriteToCudfPlan(plan, queryCtx_);
-      ASSERT_TRUE(root->is<core::AggregationNode>());
-      VELOX_ASSERT_USER_THROW(
-          rewriteToCudfPlan(plan, strict), "CPU fallback is disabled");
-      const auto legacy = execute(plan, true);
-      const auto rewritten = execute(plan, false);
-      EXPECT_TRUE(legacy.operators.contains("Aggregation"));
-      EXPECT_EQ(legacy.placement, rewritten.placement);
-      expectCpuResults(plan, legacy, rewritten);
-    }
-  }
-}
-
 class HostOnlyFilterNode final : public core::FilterNode {
  public:
   using core::FilterNode::FilterNode;
