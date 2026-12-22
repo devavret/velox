@@ -2576,6 +2576,72 @@ TEST_F(AggregationTest, avgCompanionFunctions) {
   }
 }
 
+// The input of the merge companions of a decimal sum and avg is the VARBINARY
+// state, which does not name the decimal type the state was built from.
+TEST_F(AggregationTest, decimalCompanionFunctions) {
+  auto values = makeRowVector(
+      {"k", "v"},
+      {
+          makeFlatVector<int64_t>({1, 1, 2, 2}),
+          makeNullableFlatVector<int64_t>(
+              {100, 250, 500, std::nullopt}, DECIMAL(12, 2)),
+      });
+  for (const std::string function : {"sum", "avg"}) {
+    SCOPED_TRACE(function);
+    auto partialPlan = PlanBuilder()
+                           .values({values})
+                           .singleAggregation({"k"}, {function + "_partial(v)"})
+                           .planNode();
+    auto states = cpuResults(partialPlan);
+    ASSERT_TRUE(states->childAt(1)->type()->isVarbinary());
+    AssertQueryBuilder(partialPlan).assertResults(states);
+
+    for (const auto& keys : std::vector<std::vector<std::string>>{{"k"}, {}}) {
+      SCOPED_TRACE(keys.empty() ? "global" : "grouped");
+      auto plan = PlanBuilder()
+                      .values({states, states})
+                      .singleAggregation(keys, {function + "_merge(a0)"})
+                      .planNode();
+      AssertQueryBuilder(plan).assertResults(cpuResults(plan));
+
+      // The state does not carry the scale, so the result type of the
+      // merge-extract companion has to be given with the call.
+      const auto resultType =
+          function == "sum" ? DECIMAL(38, 2) : DECIMAL(12, 2);
+      auto extractPlan =
+          PlanBuilder()
+              .values({states, states})
+              .addNode([&](std::string id, core::PlanNodePtr source) {
+                core::AggregationNode::Aggregate aggregate;
+                aggregate.call = std::make_shared<core::CallTypedExpr>(
+                    resultType,
+                    function + "_merge_extract_decimal",
+                    std::make_shared<core::FieldAccessTypedExpr>(
+                        VARBINARY(), "a0"));
+                aggregate.rawInputTypes = {VARBINARY()};
+                std::vector<core::FieldAccessTypedExprPtr> groupingKeys;
+                for (const auto& key : keys) {
+                  groupingKeys.push_back(
+                      std::make_shared<core::FieldAccessTypedExpr>(
+                          BIGINT(), key));
+                }
+                return std::make_shared<core::AggregationNode>(
+                    id,
+                    core::AggregationNode::Step::kSingle,
+                    groupingKeys,
+                    std::vector<core::FieldAccessTypedExprPtr>{},
+                    std::vector<std::string>{"a0"},
+                    std::vector<core::AggregationNode::Aggregate>{aggregate},
+                    false,
+                    false,
+                    std::move(source));
+              })
+              .planNode();
+      AssertQueryBuilder(extractPlan).assertResults(cpuResults(extractPlan));
+    }
+  }
+}
+
 // A node with array_agg skips incremental aggregation, which would copy every
 // element collected so far with each batch: its partial step emits each
 // batch's lists as they come, where a count(v) partial compacts the batches

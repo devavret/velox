@@ -215,6 +215,20 @@ std::unique_ptr<cudf::column> maskToValidityColumn(
       nullCount);
 }
 
+namespace {
+// Returns true if 'aggregate' is a merge companion, such as avg_merge, whose
+// input is a VARBINARY state. The input of a merge companion is the state, so
+// the decimal type a sum or avg state was built from is not among its input
+// types. Sum and avg keep only their decimal state as VARBINARY.
+bool readsVarbinaryState(
+    const core::AggregationNode::Aggregate& aggregate,
+    core::AggregationNode::Step companionStep) {
+  return isCompanionAggregateName(aggregate.call->name()) &&
+      !exec::isRawInput(companionStep) &&
+      aggregate.rawInputTypes[0]->isVarbinary();
+}
+} // namespace
+
 std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
     const CudfAggregationNode& aggregationNode,
     core::AggregationNode::Step step,
@@ -235,7 +249,8 @@ std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
               aggregate.call->name(), aggregate.rawInputTypes)
         : outputType->childAt(numKeys + i);
     const auto isDecimalAggregate = aggregate.rawInputTypes.size() == 1 &&
-        aggregate.rawInputTypes[0]->isDecimal();
+        (aggregate.rawInputTypes[0]->isDecimal() ||
+         readsVarbinaryState(aggregate, companionStep));
 
     // Masks apply only at raw-input steps; non-raw steps (kIntermediate/kFinal)
     // gate it off so maskIndex stays nullopt there.

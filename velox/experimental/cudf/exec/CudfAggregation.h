@@ -98,9 +98,10 @@ struct ResolvedAggregateInfo {
   // Post-permutation index of this aggregate's boolean mask column. Set only
   // for masked aggregates at raw-input steps; nullopt otherwise.
   std::optional<uint32_t> maskIndex;
-  // True if the aggregate was declared on a decimal raw input in the plan.
-  // Routing keys off the function family, not the physical batch type (which is
-  // VARBINARY/STRING on intermediate and final steps).
+  // True if the aggregate was declared on a decimal raw input in the plan, or
+  // is a merge companion that reads a VARBINARY state. Routing keys off the
+  // function family, not the physical batch type (which is VARBINARY/STRING on
+  // intermediate and final steps).
   bool isDecimalAggregate;
 };
 
