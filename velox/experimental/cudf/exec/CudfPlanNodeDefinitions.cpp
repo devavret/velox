@@ -434,7 +434,6 @@ struct LocalMergeDefinition {
     return std::make_shared<CudfNode>(
         node->id(),
         node->sources(),
-        node->outputType(),
         node->sortingKeys(),
         node->sortingOrders());
   }
@@ -706,10 +705,10 @@ std::shared_ptr<const CudfFilterProjectNode> lowerFilterProject(
   return std::make_shared<CudfFilterProjectNode>(
       project ? project->id() : filter->id(),
       filter ? filter->sources()[0] : project->sources()[0],
-      project ? project->outputType() : filter->outputType(),
       filter ? std::make_optional(filter->id()) : std::nullopt,
       project ? std::make_optional(project->id()) : std::nullopt,
       filter ? filter->filter() : nullptr,
+      project ? project->names() : std::vector<std::string>{},
       project ? project->projections() : std::vector<core::TypedExprPtr>{},
       std::dynamic_pointer_cast<const core::LazyDereferenceNode>(project) !=
           nullptr);

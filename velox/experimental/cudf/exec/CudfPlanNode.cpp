@@ -91,6 +91,37 @@ const RowTypePtr& sourceType(
   return source->outputType();
 }
 
+// Returns the output type of a CudfFilterProjectNode: a column for each
+// projection if the node projects, the columns of 'source' if it does not.
+RowTypePtr filterProjectOutputType(
+    const core::PlanNodePtr& source,
+    bool projects,
+    const std::vector<std::string>& names,
+    const std::vector<core::TypedExprPtr>& projections) {
+  const auto& inputType = sourceType("CudfFilterProject", source);
+  if (!projects) {
+    VELOX_USER_CHECK(
+        projections.empty(),
+        "CudfFilterProject projections must come with a project node ID");
+    VELOX_USER_CHECK(
+        names.empty(),
+        "CudfFilterProject column names must come with a project node ID");
+    return inputType;
+  }
+  VELOX_USER_CHECK_EQ(
+      names.size(),
+      projections.size(),
+      "CudfFilterProject must have one column name for each projection");
+  std::vector<TypePtr> types;
+  types.reserve(projections.size());
+  for (const auto& projection : projections) {
+    VELOX_USER_CHECK_NOT_NULL(
+        projection, "CudfFilterProject projections must not be null");
+    types.push_back(projection->type());
+  }
+  return ROW(std::vector<std::string>(names), std::move(types));
+}
+
 // Returns the columns of 'source', followed by a column of 'type' named
 // 'name' if that is set.
 RowTypePtr withAppendedColumn(
@@ -389,22 +420,25 @@ class FoldingContext {
 CudfFilterProjectNode::CudfFilterProjectNode(
     const core::PlanNodeId& id,
     core::PlanNodePtr source,
-    RowTypePtr outputType,
     std::optional<core::PlanNodeId> filterNodeId,
     std::optional<core::PlanNodeId> projectNodeId,
     core::TypedExprPtr filter,
+    const std::vector<std::string>& names,
     std::vector<core::TypedExprPtr> projections,
     bool lazyDereference)
-    : CudfUnaryPlanNode(id, std::move(source), std::move(outputType)),
+    : CudfUnaryPlanNode(
+          id,
+          source,
+          filterProjectOutputType(
+              source,
+              projectNodeId.has_value(),
+              names,
+              projections)),
       filterNodeId_(std::move(filterNodeId)),
       projectNodeId_(std::move(projectNodeId)),
       filter_(std::move(filter)),
       projections_(std::move(projections)),
       lazyDereference_(lazyDereference) {
-  VELOX_USER_CHECK_NOT_NULL(
-      sources_[0], "CudfFilterProject must have a source");
-  VELOX_USER_CHECK_NOT_NULL(
-      outputType_, "CudfFilterProject must have an output type");
   VELOX_USER_CHECK(
       filter_ != nullptr || projectNodeId_.has_value(),
       "CudfFilterProject must have a filter or a project node ID");
@@ -426,31 +460,6 @@ CudfFilterProjectNode::CudfFilterProjectNode(
   VELOX_USER_CHECK(
       !lazyDereference_ || filter_ == nullptr,
       "CudfFilterProject lazy dereference must not have a filter");
-  if (projectNodeId_.has_value()) {
-    VELOX_USER_CHECK_EQ(
-        projections_.size(),
-        outputType_->size(),
-        "CudfFilterProject must have one projection for each output column");
-    for (size_t i = 0; i < projections_.size(); ++i) {
-      VELOX_USER_CHECK_NOT_NULL(
-          projections_[i], "CudfFilterProject projections must not be null");
-      VELOX_USER_CHECK(
-          projections_[i]->type()->equivalent(*outputType_->childAt(i)),
-          "CudfFilterProject projection must have the type of its output column: {} is {}, got {}",
-          outputType_->nameOf(i),
-          outputType_->childAt(i)->toString(),
-          projections_[i]->type()->toString());
-    }
-  } else {
-    VELOX_USER_CHECK(
-        projections_.empty(),
-        "CudfFilterProject projections must come with a project node ID");
-    VELOX_USER_CHECK(
-        outputType_->equivalent(*sources_[0]->outputType()),
-        "CudfFilterProject without projections must keep the type of its source: {} vs. {}",
-        outputType_->toString(),
-        sources_[0]->outputType()->toString());
-  }
   const auto unsupported =
       unsupportedReason(sources_[0]->outputType(), filter_, projections_);
   VELOX_USER_CHECK(!unsupported.has_value(), "{}", unsupported.value_or(""));
@@ -853,7 +862,6 @@ core::PlanNodePtr CudfNestedLoopJoinNode::withSources(
 CudfLocalMergeNode::CudfLocalMergeNode(
     const core::PlanNodeId& id,
     std::vector<core::PlanNodePtr> sources,
-    RowTypePtr outputType,
     std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
     std::vector<core::SortOrder> sortingOrders)
     : LocalMergeNode(
@@ -866,14 +874,22 @@ CudfLocalMergeNode::CudfLocalMergeNode(
   for (const auto& source : this->sources()) {
     VELOX_USER_CHECK_NOT_NULL(
         source, "CudfLocalMerge sources must not be null");
+    VELOX_USER_CHECK_NOT_NULL(
+        source->outputType(),
+        "CudfLocalMerge sources must have an output type");
   }
-  VELOX_USER_CHECK_NOT_NULL(
-      outputType, "CudfLocalMerge must have an output type");
-  VELOX_USER_CHECK(
-      *outputType == *this->outputType(),
-      "CudfLocalMerge output type must be the type of its sources: {} vs. {}",
-      outputType->toString(),
-      this->outputType()->toString());
+  // cuDF merges tables column by column. The names come from the first
+  // source, as in the core node.
+  const auto& firstType = this->sources()[0]->outputType();
+  for (size_t i = 1; i < this->sources().size(); ++i) {
+    const auto& sourceType = this->sources()[i]->outputType();
+    VELOX_USER_CHECK(
+        sourceType->equivalent(*firstType),
+        "CudfLocalMerge sources must have the same column types: source {} has {}, source 0 has {}",
+        i,
+        sourceType->toString(),
+        firstType->toString());
+  }
   VELOX_USER_CHECK_EQ(
       this->sortingKeys().size(),
       this->sortingOrders().size(),
@@ -888,7 +904,7 @@ core::PlanNodePtr CudfLocalMergeNode::withSources(
     std::vector<core::PlanNodePtr> sources) const {
   cudf_velox::detail::checkReplacementSources(*this, sources);
   return std::make_shared<CudfLocalMergeNode>(
-      id(), std::move(sources), outputType(), sortingKeys(), sortingOrders());
+      id(), std::move(sources), sortingKeys(), sortingOrders());
 }
 
 // static

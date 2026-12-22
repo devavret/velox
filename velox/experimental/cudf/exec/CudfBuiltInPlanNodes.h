@@ -58,7 +58,7 @@ class CudfUnaryPlanNode : public CudfPlanNode {
   // The one source. Not const, so that copyWithSources() can replace it in
   // the copy.
   std::vector<core::PlanNodePtr> sources_;
-  // Derived by the constructor of the subclass or checked by it.
+  // Derived by the constructor of the subclass.
   const RowTypePtr outputType_;
 };
 
@@ -68,19 +68,20 @@ class CudfFilterProjectNode : public CudfUnaryPlanNode {
  public:
   /// 'filter' and 'filterNodeId' are set together, for a node that filters,
   /// and 'filter' is a BOOLEAN expression.
-  /// 'projectNodeId' is set for a node that projects: 'projections' then has
-  /// one expression of the matching type for each column of 'outputType'.
-  /// Without it, 'projections' is empty and 'outputType' is the type of
-  /// 'source'. 'lazyDereference' is allowed only for a projection without a
+  /// 'projectNodeId' is set for a node that projects: the output then has one
+  /// column for each of 'projections', named by 'names', as in
+  /// core::ProjectNode. Without it, 'names' and 'projections' are empty and
+  /// the output has the columns of 'source'.
+  /// 'lazyDereference' is allowed only for a projection without a
   /// filter. Throws if the arguments break these rules, or if
   /// unsupportedReason() has a reason for the node.
   CudfFilterProjectNode(
       const core::PlanNodeId& id,
       core::PlanNodePtr source,
-      RowTypePtr outputType,
       std::optional<core::PlanNodeId> filterNodeId,
       std::optional<core::PlanNodeId> projectNodeId,
       core::TypedExprPtr filter,
+      const std::vector<std::string>& names,
       std::vector<core::TypedExprPtr> projections,
       bool lazyDereference);
 
@@ -705,12 +706,12 @@ class CudfRowNumberNode : public CudfUnaryPlanNode {
 /// translator, so a subclass could not get an operator of its own.
 class CudfLocalMergeNode final : public core::LocalMergeNode {
  public:
-  /// Throws if there is no source, if 'outputType' is not the type of the
-  /// sources, or if there is not one sorting order for each sorting key.
+  /// The output has the type of the first source. Throws if there is no
+  /// source, if the sources differ in their column types, or if there is not
+  /// one sorting order for each sorting key.
   CudfLocalMergeNode(
       const core::PlanNodeId& id,
       std::vector<core::PlanNodePtr> sources,
-      RowTypePtr outputType,
       std::vector<core::FieldAccessTypedExprPtr> sortingKeys,
       std::vector<core::SortOrder> sortingOrders);
 

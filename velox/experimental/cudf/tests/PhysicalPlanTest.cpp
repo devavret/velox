@@ -610,7 +610,6 @@ TEST_F(PhysicalPlanTest, localMerge) {
   auto merge = std::make_shared<CudfLocalMergeNode>(
       "merge",
       std::vector<core::PlanNodePtr>{leftSource, rightSource},
-      left->rowType(),
       std::vector<core::FieldAccessTypedExprPtr>{
           std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")},
       std::vector<core::SortOrder>{core::SortOrder(true, false)});
@@ -660,7 +659,6 @@ TEST_F(PhysicalPlanTest, boundaryAdapterOrder) {
       "merge",
       std::vector<core::PlanNodePtr>{std::make_shared<CudfFromVeloxNode>(
           "upload", PlanBuilder().values({data}).planNode())},
-      data->rowType(),
       std::vector<core::FieldAccessTypedExprPtr>{
           std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0")},
       std::vector<core::SortOrder>{core::kAscNullsLast});
@@ -734,31 +732,39 @@ TEST_F(PhysicalPlanTest, sortArguments) {
 TEST_F(PhysicalPlanTest, localMergeArguments) {
   const auto source = upload();
   const auto key = bigintField("k");
-  const auto type = input_->rowType();
-  auto localMerge = [&](std::vector<core::PlanNodePtr> sources,
-                        RowTypePtr outputType,
-                        Keys keys) {
+  auto localMerge = [&](std::vector<core::PlanNodePtr> sources, Keys keys) {
     Orders orders(keys.size(), core::kAscNullsLast);
     return std::make_shared<CudfLocalMergeNode>(
-        "merge",
-        std::move(sources),
-        std::move(outputType),
-        std::move(keys),
-        std::move(orders));
+        "merge", std::move(sources), std::move(keys), std::move(orders));
   };
   VELOX_ASSERT_USER_THROW(
-      localMerge({}, type, {key}),
-      "CudfLocalMerge must have at least one source");
+      localMerge({}, {key}), "CudfLocalMerge must have at least one source");
   VELOX_ASSERT_USER_THROW(
-      localMerge({nullptr}, type, {key}),
-      "CudfLocalMerge sources must not be null");
+      localMerge({nullptr}, {key}), "CudfLocalMerge sources must not be null");
   VELOX_ASSERT_USER_THROW(
-      localMerge({source}, nullptr, {key}),
-      "CudfLocalMerge must have an output type");
-  VELOX_ASSERT_USER_THROW(
-      localMerge({source}, type, {nullptr}),
+      localMerge({source}, {nullptr}),
       "CudfLocalMerge sorting keys must not be null");
-  EXPECT_NE(localMerge({source}, type, {key}), nullptr);
+  VELOX_ASSERT_USER_THROW(
+      localMerge(
+          {source,
+           core::PartitionedOutputNode::single("sink", nullptr, {}, values())},
+          {key}),
+      "CudfLocalMerge sources must have an output type");
+  // cuDF merges tables column by column, so every source needs the column
+  // types of the first one.
+  const auto narrowSource = std::make_shared<CudfFromVeloxNode>(
+      "narrow-upload",
+      PlanBuilder()
+          .values({makeRowVector({"k"}, {makeFlatVector<int32_t>({1})})})
+          .planNode());
+  VELOX_ASSERT_USER_THROW(
+      localMerge({source, narrowSource}, {key}),
+      "CudfLocalMerge sources must have the same column types: source 1 has ROW<k:INTEGER>, source 0 has ROW<k:BIGINT>");
+  EXPECT_NE(localMerge({source}, {key}), nullptr);
+  // The names of the columns come from the first source.
+  EXPECT_EQ(
+      localMerge({source, buildUpload()}, {key})->outputType(),
+      source->outputType());
 }
 
 TEST_F(PhysicalPlanTest, replacementSources) {
@@ -825,7 +831,6 @@ TEST_F(PhysicalPlanTest, replacementSources) {
   const auto localMerge = std::make_shared<CudfLocalMergeNode>(
       "merge",
       std::vector<core::PlanNodePtr>{source},
-      source->outputType(),
       Keys{key},
       Orders{core::kAscNullsLast});
   const auto hashJoin = std::make_shared<CudfHashJoinNode>(
@@ -959,74 +964,74 @@ TEST_F(PhysicalPlanTest, limitArguments) {
 TEST_F(PhysicalPlanTest, filterProjectArguments) {
   const auto source = upload();
   const auto key = bigintField("k");
-  // The filter, the projections and their plan node IDs have to agree with
-  // each other and with the output type.
+  // The filter, the projections, their plan node IDs and the column names
+  // have to agree with each other.
   using Id = std::optional<core::PlanNodeId>;
+  using Names = std::vector<std::string>;
   using Exprs = std::vector<core::TypedExprPtr>;
   const core::TypedExprPtr noFilter;
   const core::TypedExprPtr filter =
       std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
-  auto filterProject = [&](RowTypePtr outputType,
-                           Id filterId,
+  auto filterProject = [&](Id filterId,
                            Id projectId,
                            core::TypedExprPtr filter,
+                           Names names,
                            Exprs projections,
                            bool lazyDereference = false) {
     return std::make_shared<CudfFilterProjectNode>(
         "filter-project",
         source,
-        std::move(outputType),
         std::move(filterId),
         std::move(projectId),
         std::move(filter),
+        names,
         std::move(projections),
         lazyDereference);
   };
-  const auto oneColumn = input_->rowType();
-  const auto twoColumns = ROW({"k", "k2"}, BIGINT());
   VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, {}, {}, noFilter, {}),
+      filterProject({}, {}, noFilter, {}, {}),
       "CudfFilterProject must have a filter or a project node ID");
   VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, {}, "project", filter, {key}),
+      filterProject({}, "project", filter, {"k"}, {key}),
       "CudfFilterProject filter must come with a filter node ID");
   VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, "filter", "project", noFilter, {key}),
+      filterProject("filter", "project", noFilter, {"k"}, {key}),
       "CudfFilterProject filter node ID must come with a filter");
   VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, "filter", {}, key, {}),
+      filterProject("filter", {}, key, {}, {}),
       "CudfFilterProject filter must be BOOLEAN: BIGINT");
   VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, "filter", {}, filter, {key}),
+      filterProject("filter", {}, filter, {}, {key}),
       "CudfFilterProject projections must come with a project node ID");
   VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, {}, "project", noFilter, {key, key}),
-      "CudfFilterProject must have one projection for each output column");
+      filterProject("filter", {}, filter, {"k"}, {}),
+      "CudfFilterProject column names must come with a project node ID");
   VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, {}, "project", noFilter, {nullptr}),
+      filterProject({}, "project", noFilter, {"k"}, {key, key}),
+      "CudfFilterProject must have one column name for each projection");
+  VELOX_ASSERT_USER_THROW(
+      filterProject({}, "project", noFilter, {"k"}, {nullptr}),
       "CudfFilterProject projections must not be null");
   VELOX_ASSERT_USER_THROW(
-      filterProject(ROW("k", DOUBLE()), {}, "project", noFilter, {key}),
-      "CudfFilterProject projection must have the type of its output column: k is DOUBLE, got BIGINT");
-  VELOX_ASSERT_USER_THROW(
-      filterProject(twoColumns, "filter", {}, filter, {}),
-      "CudfFilterProject without projections must keep the type of its source");
-  VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, "filter", "project", filter, {key}, true),
+      filterProject("filter", "project", filter, {"k"}, {key}, true),
       "CudfFilterProject lazy dereference must not have a filter");
   VELOX_ASSERT_USER_THROW(
-      filterProject(oneColumn, "filter", {}, filter, {}, true),
+      filterProject("filter", {}, filter, {}, {}, true),
       "CudfFilterProject lazy dereference must be a projection");
-  VELOX_ASSERT_USER_THROW(
-      filterProject(nullptr, {}, "project", noFilter, {key}),
-      "CudfFilterProject must have an output type");
-  EXPECT_NE(filterProject(oneColumn, "filter", {}, filter, {}), nullptr);
+  // A node that only filters has the columns of its source. A node that
+  // projects has one column for each projection.
+  EXPECT_EQ(
+      filterProject("filter", {}, filter, {}, {})->outputType(),
+      source->outputType());
+  EXPECT_EQ(
+      *filterProject({}, "project", noFilter, Names{"a", "b"}, {key, key})
+           ->outputType(),
+      *ROW({"a", "b"}, BIGINT()));
+  EXPECT_EQ(
+      *filterProject("filter", "project", filter, {"a"}, {key})->outputType(),
+      *ROW("a", BIGINT()));
   EXPECT_NE(
-      filterProject(twoColumns, {}, "project", noFilter, {key, key}), nullptr);
-  EXPECT_NE(
-      filterProject(oneColumn, "filter", "project", filter, {key}), nullptr);
-  EXPECT_NE(
-      filterProject(oneColumn, {}, "project", noFilter, {key}, true), nullptr);
+      filterProject({}, "project", noFilter, {"k"}, {key}, true), nullptr);
 }
 
 TEST_F(PhysicalPlanTest, hashJoinArguments) {
